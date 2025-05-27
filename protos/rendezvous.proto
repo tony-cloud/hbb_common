@@ -11,6 +11,7 @@ enum ConnType {
   FILE_TRANSFER = 1;
   PORT_FORWARD = 2;
   RDP = 3;
+  VIEW_CAMERA = 4;
 }
 
 message RegisterPeerResponse { bool request_pk = 2; }
@@ -59,6 +60,7 @@ message RegisterPk {
   bytes uuid = 2;
   bytes pk = 3;
   string old_id = 4;
+  bool no_register_device = 5;
 }
 
 message RegisterPkResponse {
