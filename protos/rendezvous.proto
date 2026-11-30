@@ -81,6 +81,7 @@ message PunchHole {
   ControlPermissions control_permissions = 8;
   ControlledContext controlled_context = 9;
   string webrtc_sdp_offer = 10;
+  bytes webrtc_signaling_ticket = 1001;
 }
 
 message TestNatRequest {
@@ -108,6 +109,7 @@ message PunchHoleSent {
   int32 upnp_port = 6;
   bytes socket_addr_v6 = 7;
   string webrtc_sdp_answer = 8;
+  bytes webrtc_signaling_ticket = 1001;
 }
 
 message RegisterPk {
@@ -116,6 +118,7 @@ message RegisterPk {
   bytes pk = 3;
   string old_id = 4;
   bool no_register_device = 5;
+  bool supports_webrtc_signaling_ticket = 1001;
 }
 
 message RegisterPkResponse {
@@ -189,6 +192,7 @@ message RelayResponse {
   bytes socket_addr_v6 = 10;
   int32 upnp_port = 11;
   string webrtc_sdp_answer = 12;
+  bytes webrtc_signaling_ticket = 1001;
 }
 
 message SoftwareUpdate { string url = 1; }
@@ -278,6 +282,7 @@ message IceCandidate {
   bytes socket_addr = 2;
   string session_key = 3;
   string candidate = 4;
+  bytes webrtc_signaling_ticket = 1001;
 }
 
 message RendezvousMessage {
