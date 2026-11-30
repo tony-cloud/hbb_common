@@ -2645,6 +2645,37 @@ impl UserDefaultConfig {
         Config::load_::<UserDefaultConfig>("_default")
     }
 
+    pub fn explicit_user_default_option(key: &str) -> Result<Option<String>> {
+        let stored: toml::Table = try_load_path(Config::file_("_default"))?;
+        match stored.get("options") {
+            Some(toml::Value::Table(options)) => match options.get(key) {
+                Some(toml::Value::String(value)) => Ok(Some(value.clone())),
+                Some(_) => Err(anyhow!("Invalid stored user default option {key}")),
+                None => Ok(None),
+            },
+            Some(_) => Err(anyhow!("Invalid user default options")),
+            None => Ok(None),
+        }
+    }
+
+    pub fn set_explicit_user_default_option(key: &str, value: String) -> Result<()> {
+        if OVERWRITE_DISPLAY_SETTINGS.read().unwrap().contains_key(key) {
+            return Ok(());
+        }
+        let mut cache = USER_DEFAULT_CONFIG.write().unwrap();
+        let path = Config::file_("_default");
+        let mut stored: toml::Table = try_load_path(path.clone())?;
+        let options = stored
+            .entry("options")
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+            .as_table_mut()
+            .ok_or_else(|| anyhow!("Invalid user default options"))?;
+        options.insert(key.to_owned(), value.into());
+        store_path(path, toml::Value::Table(stored))?;
+        *cache = (Self::load(), Instant::now());
+        Ok(())
+    }
+
     pub fn explicit_display_option(option: PeerDisplayOption) -> Result<Option<String>> {
         let stored: toml::Table = try_load_path(Config::file_("_default"))?;
         match stored.get("options") {
@@ -4079,6 +4110,78 @@ mod tests {
         assert!(PeerDisplayOption::ALL
             .iter()
             .all(|option| !new_peer.contains_key(option.key())));
+    }
+
+    #[test]
+    fn user_default_option_preserves_monitor_toolbar_choice_and_omission() {
+        const KEY: &str = "show_monitors_toolbar";
+        struct RestoreProfile {
+            app_name: String,
+            cached: (UserDefaultConfig, Instant),
+            default: Option<String>,
+            directory: Option<PathBuf>,
+        }
+        impl Drop for RestoreProfile {
+            fn drop(&mut self) {
+                *APP_NAME.write().unwrap() = std::mem::take(&mut self.app_name);
+                *USER_DEFAULT_CONFIG.write().unwrap() = self.cached.clone();
+                let mut defaults = DEFAULT_DISPLAY_SETTINGS.write().unwrap();
+                if let Some(value) = self.default.take() {
+                    defaults.insert(KEY.to_owned(), value);
+                } else {
+                    defaults.remove(KEY);
+                }
+                if let Some(directory) = self.directory.take() {
+                    fs::remove_dir_all(directory).unwrap();
+                }
+            }
+        }
+
+        let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
+        let id = crate::uuid::Uuid::new_v4().simple().to_string();
+        let mut restore = RestoreProfile {
+            cached: USER_DEFAULT_CONFIG.read().unwrap().clone(),
+            default: DEFAULT_DISPLAY_SETTINGS
+                .write()
+                .unwrap()
+                .insert(KEY.into(), "N".into()),
+            app_name: std::mem::replace(
+                &mut *APP_NAME.write().unwrap(),
+                format!("TcDeskPolicyTest-{id}"),
+            ),
+            directory: None,
+        };
+        let path = Config::file_("_default");
+        let directory = path
+            .ancestors()
+            .skip(1)
+            .find(|dir| {
+                dir.file_name()
+                    .is_some_and(|name| name.to_string_lossy().contains(&id))
+            })
+            .unwrap();
+        assert!(directory.is_absolute());
+        fs::create_dir_all(directory.parent().unwrap()).unwrap();
+        fs::create_dir(directory).unwrap();
+        restore.directory = Some(directory.to_path_buf());
+        eprintln!("Monitor toolbar config test profile: {}", directory.display());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"[options]\nview_style = \"adaptive\"\n").unwrap();
+
+        UserDefaultConfig::load().set("view_style".to_owned(), "original".to_owned());
+        assert_eq!(
+            UserDefaultConfig::explicit_user_default_option(KEY).unwrap(),
+            None
+        );
+        UserDefaultConfig::set_explicit_user_default_option(KEY, "N".to_owned()).unwrap();
+        UserDefaultConfig::load().set("view_style".to_owned(), "adaptive".to_owned());
+        assert_eq!(
+            UserDefaultConfig::explicit_user_default_option(KEY)
+                .unwrap()
+                .as_deref(),
+            Some("N")
+        );
+        assert_eq!(UserDefaultConfig::load().get("view_style"), "adaptive");
     }
 
     #[test]
