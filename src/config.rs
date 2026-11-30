@@ -49,12 +49,13 @@ pub const READ_TIMEOUT: u64 = 18_000;
 // https://www.onsip.com/voip-resources/voip-fundamentals/what-is-nat-keepalive
 pub const REG_INTERVAL: i64 = 15_000;
 pub const COMPRESS_LEVEL: i32 = 3;
+pub const DEFAULT_APP_NAME: &str = "TcDesk";
 const SERIAL: i32 = 3;
 const CONFIG_STORE_LOG_INTERVAL: Duration = Duration::from_secs(30);
 
 #[cfg(target_os = "macos")]
 lazy_static::lazy_static! {
-    pub static ref ORG: RwLock<String> = RwLock::new("com.carriez".to_owned());
+    pub static ref ORG: RwLock<String> = RwLock::new("org.tonycloud".to_owned());
 }
 
 type Size = (i32, i32, i32, i32);
@@ -71,7 +72,7 @@ lazy_static::lazy_static! {
         _ => "",
     }.to_owned());
     pub static ref EXE_RENDEZVOUS_SERVER: RwLock<String> = Default::default();
-    pub static ref APP_NAME: RwLock<String> = RwLock::new("RustDesk".to_owned());
+    pub static ref APP_NAME: RwLock<String> = RwLock::new(DEFAULT_APP_NAME.to_owned());
     static ref KEY_PAIR: Mutex<Option<KeyPair>> = Default::default();
     static ref USER_DEFAULT_CONFIG: RwLock<(UserDefaultConfig, Instant)> = RwLock::new((UserDefaultConfig::load(), Instant::now()));
     pub static ref NEW_STORED_PEER_CONFIG: Mutex<HashSet<String>> = Default::default();
@@ -3830,6 +3831,22 @@ mod tests {
                 0o600
             );
         }
+    }
+
+    #[test]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    fn default_profile_uses_tcdesk_namespace() {
+        let file = Config::file();
+        assert!(file.ends_with("TcDesk.toml"));
+        #[cfg(target_os = "macos")]
+        assert!(file.ends_with("org.tonycloud.TcDesk/TcDesk.toml"));
+        #[cfg(not(windows))]
+        assert_eq!(
+            Config::ipc_path("_service"),
+            "/tmp/TcDesk-service/ipc_service"
+        );
+        #[cfg(windows)]
+        assert_eq!(Config::ipc_path("_service"), r"\\.\pipe\TcDesk\query_service");
     }
 
     #[test]
