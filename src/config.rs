@@ -2388,6 +2388,27 @@ impl LocalConfig {
         .unwrap_or_default()
     }
 
+    /// Reads the stored preference so another desktop process sees the user's last saved choice.
+    pub fn get_explicit_option(k: &str) -> Option<String> {
+        Self::load().options.remove(k)
+    }
+
+    /// Preserve an explicit user choice even when it matches a shipped default.
+    pub fn set_explicit_option(k: String, value: String) -> crate::ResultType<()> {
+        if OVERWRITE_LOCAL_SETTINGS.read().unwrap().contains_key(&k) {
+            return Ok(());
+        }
+        let mut cached = LOCAL_CONFIG.write().unwrap();
+        let path = Config::file_("_local");
+        let mut stored: Self = try_load_path(path.clone())?;
+        if stored.options.get(&k) != Some(&value) {
+            stored.options.insert(k, value);
+            store_path(path, &stored)?;
+        }
+        *cached = stored;
+        Ok(())
+    }
+
     pub fn get_bool_option(k: &str) -> bool {
         option2bool(k, &Self::get_option(k))
     }
@@ -3574,6 +3595,36 @@ mod tests {
         assert_eq!(incoming["present"], "local");
         assert!(!incoming.contains_key("absent"));
         assert_eq!(incoming["editable"], "changed");
+    }
+
+    #[test]
+    fn explicit_local_option_distinguishes_absence_from_a_saved_build_default() {
+        let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
+        let path = Config::file_("_local");
+        let _restore = ConfigFileRestoreGuard::new(path.clone());
+        let cached = LOCAL_CONFIG.read().unwrap().clone();
+        let key = "test-explicit-local-option";
+        DEFAULT_LOCAL_SETTINGS
+            .write().unwrap().insert(key.into(), "Y".into());
+        assert_eq!(LocalConfig::get_option(key), "Y");
+        assert_eq!(LocalConfig::get_explicit_option(key), None);
+        LocalConfig::set_explicit_option(key.into(), "Y".into()).unwrap();
+        assert_eq!(LocalConfig::get_explicit_option(key).as_deref(), Some("Y"));
+
+        let mut external = LocalConfig::load();
+        external.options.insert(key.into(), "N".into());
+        external.options.insert("other-window".into(), "edited".into());
+        store_path(path.clone(), &external).unwrap();
+        assert_eq!(LocalConfig::get_explicit_option(key).as_deref(), Some("N"));
+        fs::write(&path, b"[invalid").unwrap();
+        assert!(LocalConfig::set_explicit_option(key.into(), "Y".into()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"[invalid");
+        store_path(path, &external).unwrap();
+        LocalConfig::set_explicit_option(key.into(), "Y".into()).unwrap();
+        assert_eq!(LocalConfig::get_explicit_option(key).as_deref(), Some("Y"));
+        assert_eq!(LocalConfig::get_option("other-window"), "edited");
+        DEFAULT_LOCAL_SETTINGS.write().unwrap().remove(key);
+        *LOCAL_CONFIG.write().unwrap() = cached;
     }
 
     #[test]
