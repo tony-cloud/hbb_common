@@ -85,6 +85,7 @@ pub struct WsFramedStream {
     addr: SocketAddr,
     encrypt: Option<Encrypt>,
     send_timeout: u64,
+    tls_verified: bool,
 }
 
 impl WsFramedStream {
@@ -122,7 +123,7 @@ impl WsFramedStream {
         local_addr: Option<SocketAddr>,
         proxy_conf: Option<&Socks5Server>,
         ms_timeout: u64,
-    ) -> ResultType<(WsStream, SocketAddr)> {
+    ) -> ResultType<(WsStream, SocketAddr, bool)> {
         let tls_type = get_cached_tls_type(url);
         let is_tls_type_cached = tls_type.is_some();
         let tls_type = tls_type.unwrap_or(TlsType::Rustls);
@@ -150,13 +151,14 @@ impl WsFramedStream {
         is_tls_type_cached: bool,
         danger_accept_invalid_cert: Option<bool>,
         original_danger_accept_invalid_certs: Option<bool>,
-    ) -> ResultType<(WsStream, SocketAddr)> {
+    ) -> ResultType<(WsStream, SocketAddr, bool)> {
         let ws_config = None;
         let request = url
             .into_client_request()
             .map_err(|e| Error::new(ErrorKind::Other, e))?;
-        let connector =
-            Self::get_connector(&tls_type, danger_accept_invalid_cert.unwrap_or(false))?;
+        let accepts_invalid_cert = danger_accept_invalid_cert.unwrap_or(false);
+        let connector = Self::get_connector(&tls_type, accepts_invalid_cert)?;
+        let validates_certificate = !accepts_invalid_cert || connector.is_none();
         let result = if let Some(proxy_conf) = proxy_conf {
             let host = request.uri().host().ok_or_else(|| {
                 Error::new(ErrorKind::InvalidInput, "Invalid WebSocket URL: no host")
@@ -210,16 +212,27 @@ impl WsFramedStream {
         };
         match result {
             Ok(stream) => {
-                upsert_tls_cache(url, tls_type, danger_accept_invalid_cert.unwrap_or(false));
-                match stream {
+                upsert_tls_cache(url, tls_type, accepts_invalid_cert);
+                let (stream, addr, uses_tls) = match stream {
                     Either::Left(stream) => {
                         // MaybeTlsStream::get_ref() handles Plain, NativeTls and Rustls,
                         // returning the underlying TcpStream for local_addr().
                         let addr = stream.get_ref().get_ref().local_addr()?;
-                        Ok((Either::Left(stream), addr))
+                        let uses_tls = matches!(
+                            stream.get_ref(),
+                            MaybeTlsStream::NativeTls(_) | MaybeTlsStream::Rustls(_)
+                        );
+                        (Either::Left(stream), addr, uses_tls)
                     }
-                    Either::Right((stream, addr)) => Ok((Either::Right(stream), addr)),
-                }
+                    Either::Right((stream, addr)) => {
+                        let uses_tls = matches!(
+                            stream.get_ref(),
+                            MaybeTlsStream::NativeTls(_) | MaybeTlsStream::Rustls(_)
+                        );
+                        (Either::Right(stream), addr, uses_tls)
+                    }
+                };
+                Ok((stream, addr, uses_tls && validates_certificate))
             }
             Err(e) => match (tls_type, is_tls_type_cached, danger_accept_invalid_cert) {
                 (TlsType::Rustls, _, None) => {
@@ -305,7 +318,7 @@ impl WsFramedStream {
         ms_timeout: u64,
     ) -> ResultType<Self> {
         let proxy_conf = Config::get_socks();
-        let (stream, addr) =
+        let (stream, addr, tls_verified) =
             Self::connect(url.as_ref(), local_addr, proxy_conf.as_ref(), ms_timeout).await?;
 
         let ws = Self {
@@ -313,6 +326,7 @@ impl WsFramedStream {
             addr,
             encrypt: None,
             send_timeout: ms_timeout,
+            tls_verified,
         };
 
         Ok(ws)
@@ -368,6 +382,11 @@ impl WsFramedStream {
     #[inline]
     pub fn is_secured(&self) -> bool {
         self.encrypt.is_some()
+    }
+
+    /// Whether this WebSocket's TLS connection validated the peer certificate.
+    pub fn is_tls_verified(&self) -> bool {
+        self.tls_verified
     }
 
     #[inline]
@@ -593,6 +612,7 @@ mod tests {
             addr,
             encrypt: None,
             send_timeout: 0,
+            tls_verified: false,
         }
     }
 

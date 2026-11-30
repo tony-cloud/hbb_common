@@ -176,6 +176,7 @@ async fn proxy_round_trip(
             .map(Stream::WebSocket)
             .unwrap()
     };
+    assert!(matches!(&stream, Stream::WebSocket(ws) if !ws.is_tls_verified()));
     exchange(stream).await;
     timeout(Duration::from_millis(TIMEOUT), server)
         .await
@@ -252,6 +253,7 @@ async fn direct_round_trip(wss: bool) {
         client_addr
     });
     let stream = socket_client::connect_tcp(url, TIMEOUT).await.unwrap();
+    assert!(matches!(&stream, Stream::WebSocket(ws) if !ws.is_tls_verified()));
     let local_addr = stream.local_addr();
     exchange(stream).await;
     let client_addr = timeout(Duration::from_millis(TIMEOUT), server)
