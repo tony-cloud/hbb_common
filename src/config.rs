@@ -1821,6 +1821,36 @@ impl Config {
 const PEERS: &str = "peers";
 static PEER_CONFIG_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PeerDisplayOption {
+    ViewStyle,
+    ImageQuality,
+    ShowRemoteCursor,
+}
+
+impl PeerDisplayOption {
+    pub const ALL: [Self; 3] = [Self::ViewStyle, Self::ImageQuality, Self::ShowRemoteCursor];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::ViewStyle => keys::OPTION_VIEW_STYLE,
+            Self::ImageQuality => keys::OPTION_IMAGE_QUALITY,
+            Self::ShowRemoteCursor => "show_remote_cursor",
+        }
+    }
+
+    fn peer_value(self, table: &toml::Table) -> Result<Option<&toml::Value>> {
+        let value = table.get(self.key());
+        if value.is_some_and(|value| match self {
+            Self::ShowRemoteCursor => !value.is_bool(),
+            _ => !value.is_str(),
+        }) {
+            return Err(anyhow!("Invalid stored display option {}", self.key()));
+        }
+        Ok(value)
+    }
+}
+
 impl PeerConfig {
     pub fn load(id: &str) -> PeerConfig {
         let _lock = CONFIG.read().unwrap();
@@ -1841,7 +1871,15 @@ impl PeerConfig {
                     }
                 }
                 if store {
-                    config.store_(id);
+                    if let Err(err) = config.store_(id, Some(&PeerDisplayOption::ALL)) {
+                        crate::throttled_log!(
+                            CONFIG_STORE_LOG_INTERVAL,
+                            error,
+                            "Failed to repair peer config '{}': {}",
+                            id,
+                            err
+                        );
+                    }
                 }
                 // Credentials must not reach general-purpose peer settings or UI data.
                 config.trusted_device_v2.clear();
@@ -1861,10 +1899,33 @@ impl PeerConfig {
 
     pub fn store(&self, id: &str) {
         let _lock = CONFIG.read().unwrap();
-        self.store_(id);
+        if let Err(err) = self.store_(id, None) {
+            crate::throttled_log!(
+                CONFIG_STORE_LOG_INTERVAL,
+                error,
+                "Failed to read peer config '{}'; skipping save: {}",
+                id,
+                err
+            );
+        }
     }
 
-    fn store_(&self, id: &str) {
+    pub fn explicit_display_option(id: &str, option: PeerDisplayOption) -> Result<Option<String>> {
+        let _lock = PEER_CONFIG_WRITE_LOCK.lock().unwrap();
+        let stored = try_load_path(Self::path(id))?;
+        Ok(match option.peer_value(&stored)? {
+            Some(toml::Value::String(value)) if !value.is_empty() => Some(value.clone()),
+            Some(toml::Value::Boolean(value)) => Some(if *value { "Y" } else { "N" }.to_owned()),
+            _ => None,
+        })
+    }
+
+    pub fn store_preserving_display(&self, id: &str, preserve: &[PeerDisplayOption]) -> Result<()> {
+        let _lock = CONFIG.read().unwrap();
+        self.store_(id, Some(preserve))
+    }
+
+    fn store_(&self, id: &str, preserve: Option<&[PeerDisplayOption]>) -> Result<()> {
         let mut config = self.clone();
         config.password =
             encrypt_vec_or_original(&config.password, PASSWORD_ENC_VERSION, ENCRYPT_MAX_LEN);
@@ -1874,24 +1935,48 @@ impl PeerConfig {
             }
         }
         let _lock = PEER_CONFIG_WRITE_LOCK.lock().unwrap();
+        let path = Self::path(id);
         // A stale settings snapshot must not overwrite a newly issued credential.
-        config.trusted_device_v2 = match try_load_path_for_store::<Self>(Self::path(id)) {
-            Ok(stored) => stored.trusted_device_v2,
-            Err(err) => {
-                crate::throttled_log!(
-                    CONFIG_STORE_LOG_INTERVAL,
-                    error,
-                    "Failed to read peer config '{}'; skipping save: {}",
-                    id,
-                    err
-                );
-                return;
+        if let Some(preserve) = preserve {
+            let stored: toml::Table = try_load_path(path.clone())?;
+            config.trusted_device_v2 = match stored.get("trusted_device_v2") {
+                Some(toml::Value::String(value)) => value.clone(),
+                Some(_) => return Err(anyhow!("Invalid stored peer credential")),
+                None => String::new(),
+            };
+            Self::store_display_config(path, config, &stored, preserve)?;
+        } else {
+            config.trusted_device_v2 =
+                try_load_path_for_store::<Self>(path.clone())?.trusted_device_v2;
+            if let Err(err) = store_path(path, config) {
+                log::error!("Failed to store config: {}", err);
             }
-        };
-        if let Err(err) = store_path(Self::path(id), config) {
-            log::error!("Failed to store config: {}", err);
         }
         NEW_STORED_PEER_CONFIG.lock().unwrap().insert(id.to_owned());
+        Ok(())
+    }
+
+    fn store_display_config(
+        path: PathBuf,
+        config: Self,
+        stored: &toml::Table,
+        preserve: &[PeerDisplayOption],
+    ) -> Result<()> {
+        let mut outgoing = toml::Value::try_from(config)?;
+        let table = outgoing
+            .as_table_mut()
+            .ok_or_else(|| anyhow!("Invalid serialized peer configuration"))?;
+        for &option in preserve {
+            match option.peer_value(stored)? {
+                Some(value) => {
+                    table.insert(option.key().to_owned(), value.clone());
+                }
+                None => {
+                    table.remove(option.key());
+                }
+            }
+        }
+        store_path(path, outgoing)
     }
 
     pub fn get_trusted_device_v2(id: &str) -> crate::ResultType<String> {
@@ -1906,10 +1991,27 @@ impl PeerConfig {
         info: PeerInfoSerde,
     ) -> crate::ResultType<()> {
         let _lock = PEER_CONFIG_WRITE_LOCK.lock().unwrap();
-        let mut config: Self = try_load_path(Self::path(id))?;
+        let path = Self::path(id);
+        let (mut config, stored) = match confy::load_path::<toml::Table>(&path) {
+            Ok(table) => {
+                let config = toml::Value::Table(table.clone())
+                    .try_into::<Self>()
+                    .map_err(|_| anyhow!("Invalid peer configuration file"))?;
+                (config, table)
+            }
+            Err(confy::ConfyError::GeneralLoadError(err))
+                if err.kind() == std::io::ErrorKind::NotFound =>
+            {
+                (Self::default(), toml::Table::new())
+            }
+            Err(confy::ConfyError::BadTomlData(_)) => {
+                return Err(anyhow!("Invalid peer configuration file"));
+            }
+            Err(err) => return Err(err.into()),
+        };
         config.trusted_device_v2 = value;
         config.info = info;
-        store_path(Self::path(id), config)
+        Self::store_display_config(path, config, &stored, &PeerDisplayOption::ALL)
     }
 
     pub fn remove(id: &str) {
@@ -2541,6 +2643,46 @@ impl UserDefaultConfig {
 
     pub fn load() -> UserDefaultConfig {
         Config::load_::<UserDefaultConfig>("_default")
+    }
+
+    pub fn explicit_display_option(option: PeerDisplayOption) -> Result<Option<String>> {
+        let stored: toml::Table = try_load_path(Config::file_("_default"))?;
+        match stored.get("options") {
+            Some(toml::Value::Table(options)) => Self::display_value(options, option),
+            Some(_) => Err(anyhow!("Invalid user default options")),
+            None => Ok(None),
+        }
+    }
+
+    pub fn set_explicit_display_option(option: PeerDisplayOption, value: String) -> Result<()> {
+        if OVERWRITE_DISPLAY_SETTINGS.read().unwrap().contains_key(option.key()) {
+            return Ok(());
+        }
+        let mut cache = USER_DEFAULT_CONFIG.write().unwrap();
+        let path = Config::file_("_default");
+        let mut stored: toml::Table = try_load_path(path.clone())?;
+        let options = stored
+            .entry("options")
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+            .as_table_mut()
+            .ok_or_else(|| anyhow!("Invalid user default options"))?;
+        Self::display_value(options, option)?;
+        if value.is_empty() {
+            options.remove(option.key());
+        } else {
+            options.insert(option.key().to_owned(), value.into());
+        }
+        store_path(path, toml::Value::Table(stored))?;
+        *cache = (Self::load(), Instant::now());
+        Ok(())
+    }
+
+    fn display_value(options: &toml::Table, option: PeerDisplayOption) -> Result<Option<String>> {
+        match options.get(option.key()) {
+            Some(toml::Value::String(value)) => Ok((!value.is_empty()).then(|| value.clone())),
+            Some(_) => Err(anyhow!("Invalid stored display option {}", option.key())),
+            None => Ok(None),
+        }
     }
 
     #[inline]
@@ -3859,6 +4001,120 @@ mod tests {
             let cfg = toml::from_str::<PeerConfig>(wrong_field_str);
             assert_eq!(cfg, Ok(cfg_to_compare), "Failed to test wrong_field_str");
         }
+    }
+
+    #[test]
+    fn peer_display_absence_survives_settings_and_credential_saves() {
+        use PeerDisplayOption::{ImageQuality, ShowRemoteCursor, ViewStyle};
+
+        let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
+        let id = "test-managed-display-peer";
+        let path = PeerConfig::path(id);
+        let _restore = ConfigFileRestoreGuard::new(path.clone());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "image_quality = \"balanced\"\nview_style = \"\"\n").unwrap();
+        let verify_display = || {
+            let stored: toml::Table = try_load_path(path.clone()).unwrap();
+            assert_eq!(stored["view_style"].as_str(), Some(""));
+            assert!(!stored.contains_key("show_remote_cursor"));
+            assert_eq!(
+                PeerConfig::explicit_display_option(id, ImageQuality)
+                    .unwrap()
+                    .as_deref(),
+                Some("balanced")
+            );
+            assert_eq!(
+                PeerConfig::explicit_display_option(id, ViewStyle).unwrap(),
+                None
+            );
+        };
+
+        let mut config = PeerConfig::load(id);
+        config.show_remote_cursor.v = true;
+        config.image_quality = "best".to_owned();
+        config.options.insert("example-option".into(), "Y".into());
+        config
+            .store_preserving_display(id, &PeerDisplayOption::ALL)
+            .unwrap();
+        assert_eq!(PeerConfig::load(id).options["example-option"], "Y");
+        verify_display();
+
+        PeerConfig::set_trusted_device_v2(id, "test-credential".into(), PeerInfoSerde::default())
+            .unwrap();
+        assert_eq!(
+            PeerConfig::get_trusted_device_v2(id).unwrap(),
+            "test-credential"
+        );
+        verify_display();
+
+        let mut stored: toml::Table = try_load_path(path.clone()).unwrap();
+        stored.insert(
+            "password".into(),
+            toml::Value::try_from(vec![1, 2, 3]).unwrap(),
+        );
+        store_path(path.clone(), toml::Value::Table(stored)).unwrap();
+        assert_eq!(PeerConfig::load(id).password, vec![1, 2, 3]);
+        let repaired: toml::Table = try_load_path(path.clone()).unwrap();
+        assert!(repaired["password"].as_array().unwrap().len() > 3);
+        verify_display();
+
+        config
+            .store_preserving_display(id, &[ViewStyle, ImageQuality])
+            .unwrap();
+        assert_eq!(
+            PeerConfig::explicit_display_option(id, ShowRemoteCursor)
+                .unwrap()
+                .as_deref(),
+            Some("Y")
+        );
+        fs::write(&path, b"[invalid").unwrap();
+        assert!(config.store_preserving_display(id, &[]).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"[invalid");
+
+        PeerConfig::remove(id);
+        PeerConfig::set_trusted_device_v2(id, "test-credential".into(), PeerInfoSerde::default())
+            .unwrap();
+        assert_eq!(PeerConfig::load(id).options, PeerConfig::default().options);
+        let new_peer: toml::Table = try_load_path(path).unwrap();
+        assert!(PeerDisplayOption::ALL
+            .iter()
+            .all(|option| !new_peer.contains_key(option.key())));
+    }
+
+    #[test]
+    fn user_display_setting_keeps_an_explicit_shipped_default() {
+        let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
+        let path = Config::file_("_default");
+        let _restore = ConfigFileRestoreGuard::new(path.clone());
+        let cached = USER_DEFAULT_CONFIG.read().unwrap().clone();
+        let option = PeerDisplayOption::ImageQuality;
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"[options]\nview_style = \"adaptive\"\n").unwrap();
+        let old = DEFAULT_DISPLAY_SETTINGS
+            .write()
+            .unwrap()
+            .insert(option.key().into(), "balanced".into());
+        assert_eq!(
+            UserDefaultConfig::explicit_display_option(option).unwrap(),
+            None
+        );
+        UserDefaultConfig::set_explicit_display_option(option, "balanced".to_owned()).unwrap();
+        assert_eq!(
+            UserDefaultConfig::explicit_display_option(option)
+                .unwrap()
+                .as_deref(),
+            Some("balanced")
+        );
+        assert_eq!(UserDefaultConfig::load().get("view_style"), "adaptive");
+        if let Some(old) = old {
+            DEFAULT_DISPLAY_SETTINGS
+                .write()
+                .unwrap()
+                .insert(option.key().into(), old);
+        } else {
+            DEFAULT_DISPLAY_SETTINGS.write().unwrap().remove(option.key());
+        }
+        *USER_DEFAULT_CONFIG.write().unwrap() = cached;
     }
 
     #[test]
