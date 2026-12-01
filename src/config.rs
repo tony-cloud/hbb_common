@@ -2007,10 +2007,18 @@ pub enum PeerDisplayOption {
     CustomFps,
     CodecPreference,
     I444,
+    ViewOnly,
+    DisableAudio,
+    DisableClipboard,
+    EnableFileCopyPaste,
+    SyncInitClipboard,
+    LockAfterSessionEnd,
+    PrivacyMode,
+    TerminalPersistent,
 }
 
 impl PeerDisplayOption {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 27] = [
         Self::ViewStyle,
         Self::ImageQuality,
         Self::ShowRemoteCursor,
@@ -2030,6 +2038,14 @@ impl PeerDisplayOption {
         Self::CustomFps,
         Self::CodecPreference,
         Self::I444,
+        Self::ViewOnly,
+        Self::DisableAudio,
+        Self::DisableClipboard,
+        Self::EnableFileCopyPaste,
+        Self::SyncInitClipboard,
+        Self::LockAfterSessionEnd,
+        Self::PrivacyMode,
+        Self::TerminalPersistent,
     ];
 
     pub fn key(self) -> &'static str {
@@ -2055,7 +2071,29 @@ impl PeerDisplayOption {
             Self::CustomFps => keys::OPTION_CUSTOM_FPS,
             Self::CodecPreference => keys::OPTION_CODEC_PREFERENCE,
             Self::I444 => keys::OPTION_I444,
+            Self::ViewOnly => "view_only",
+            Self::DisableAudio => "disable_audio",
+            Self::DisableClipboard => "disable_clipboard",
+            Self::EnableFileCopyPaste => keys::OPTION_ENABLE_FILE_COPY_PASTE,
+            Self::SyncInitClipboard => "sync-init-clipboard",
+            Self::LockAfterSessionEnd => "lock_after_session_end",
+            Self::PrivacyMode => "privacy_mode",
+            Self::TerminalPersistent => "terminal-persistent",
         }
+    }
+
+    pub fn is_session_restriction(self) -> bool {
+        matches!(
+            self,
+            Self::ViewOnly
+                | Self::DisableAudio
+                | Self::DisableClipboard
+                | Self::EnableFileCopyPaste
+                | Self::SyncInitClipboard
+                | Self::LockAfterSessionEnd
+                | Self::PrivacyMode
+                | Self::TerminalPersistent
+        )
     }
 
     pub fn is_nested(self) -> bool {
@@ -2103,6 +2141,7 @@ impl PeerDisplayOption {
             | Self::ShowQualityMonitor => !value.is_bool(),
             Self::EdgeScrollEdgeThickness | Self::TrackpadSpeed => !value.is_integer(),
             Self::CustomImageQuality => !value.is_array(),
+            option if option.is_session_restriction() => !value.is_bool(),
             _ => !value.is_str(),
         }) {
             return Err(anyhow!("Invalid stored display option {}", self.key()));
@@ -2181,6 +2220,12 @@ impl PeerDisplayOption {
             .then(|| value.into()),
             Self::I444 => matches!(value.as_str(), "Y" | "N" | "").then(|| value.into()),
             Self::ViewStyle | Self::ImageQuality | Self::ShowRemoteCursor => None,
+            _ => match value.as_str() {
+                "Y" => Some(true.into()),
+                "N" | "" => Some(false.into()),
+                _ if is_fixed => Some(false.into()),
+                _ => None,
+            },
         }
     }
 }
@@ -2350,6 +2395,25 @@ impl PeerConfig {
         let table = outgoing
             .as_table_mut()
             .ok_or_else(|| anyhow!("Invalid serialized peer configuration"))?;
+        if let Some(stored) =
+            stored.filter(|_| display.preserve.contains(&PeerDisplayOption::PrivacyMode))
+        {
+            const IMPL_KEY: &str = "privacy-mode-impl-key";
+            let implementation = stored
+                .get("options")
+                .and_then(toml::Value::as_table)
+                .and_then(|options| options.get(IMPL_KEY));
+            if let Some(value) = implementation {
+                table
+                    .entry("options")
+                    .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+                    .as_table_mut()
+                    .ok_or_else(|| anyhow!("Invalid serialized peer options"))?
+                    .insert(IMPL_KEY.to_owned(), value.clone());
+            } else if let Some(options) = table.get_mut("options").and_then(toml::Value::as_table_mut) {
+                options.remove(IMPL_KEY);
+            }
+        }
         for &option in display.preserve {
             let value = match stored {
                 Some(stored) => option.peer_value(stored)?.cloned(),
@@ -4702,8 +4766,9 @@ unrelated = "disk-sibling"
     #[test]
     fn peer_display_absence_survives_settings_and_credential_saves() {
         use PeerDisplayOption::{
-            CodecPreference, CustomFps, CustomImageQuality, I444, ImageQuality,
-            ShowQualityMonitor, ShowRemoteCursor, TrackpadSpeed, ViewStyle, ZoomCursor,
+            CodecPreference, CustomFps, CustomImageQuality, I444, ImageQuality, PrivacyMode,
+            ShowQualityMonitor, ShowRemoteCursor, SyncInitClipboard, TrackpadSpeed, ViewOnly,
+            ViewStyle, ZoomCursor,
         };
 
         struct RestoreProfile(String, (UserDefaultConfig, Instant), PathBuf, Option<String>);
@@ -4752,8 +4817,8 @@ unrelated = "disk-sibling"
         fs::write(
             &path,
             "image_quality = \"balanced\"\nview_style = \"\"\nfollow_remote_window = false\n\
-             edge_scroll_edge_thickness = 100\ntrackpad-speed = 100\n\
-             [options]\nzoom-cursor = \"\"\nswap-left-right-mouse = \"N\"\nneighbor = \"keep\"\n",
+             edge_scroll_edge_thickness = 100\ntrackpad-speed = 100\nview_only = false\nprivacy_mode = true\n\
+             [options]\nzoom-cursor = \"\"\nswap-left-right-mouse = \"N\"\nneighbor = \"keep\"\nprivacy-mode-impl-key = \"original\"\n",
         )
         .unwrap();
         let verify_display = || {
@@ -4780,6 +4845,13 @@ unrelated = "disk-sibling"
                 Some("Y")
             );
             assert_eq!(stored["options"]["neighbor"].as_str(), Some("keep"));
+            assert_eq!(stored[ViewOnly.key()].as_bool(), Some(false));
+            assert_eq!(stored[PrivacyMode.key()].as_bool(), Some(true));
+            assert_eq!(
+                stored["options"]["privacy-mode-impl-key"].as_str(),
+                Some("original")
+            );
+            assert!(!stored.contains_key(SyncInitClipboard.key()));
             assert_eq!(
                 PeerConfig::explicit_display_option(id, ImageQuality)
                     .unwrap()
@@ -4798,6 +4870,10 @@ unrelated = "disk-sibling"
         config.follow_remote_window.v = true;
         config.edge_scroll_edge_thickness = 120;
         config.trackpad_speed = 300;
+        config.view_only.v = true;
+        config.privacy_mode.v = false;
+        config.sync_init_clipboard.v = true;
+        config.options.remove("privacy-mode-impl-key");
         config.options.insert("collapse_toolbar".into(), "Y".into());
         config.options.remove("zoom-cursor");
         config.options.insert("example-option".into(), "Y".into());
@@ -4806,6 +4882,17 @@ unrelated = "disk-sibling"
             .unwrap();
         assert_eq!(PeerConfig::load(id).options["example-option"], "Y");
         verify_display();
+
+        let privacy_peer = "test-peer-privacy-implementation-only";
+        fs::write(
+            PeerConfig::path(privacy_peer),
+            "[options]\nprivacy-mode-impl-key = \"original\"\n",
+        )
+        .unwrap();
+        let mut sparse_config = PeerConfig::load(privacy_peer);
+        sparse_config.options.clear();
+        sparse_config.store_preserving_display(privacy_peer, &[PrivacyMode]).unwrap();
+        assert_eq!(PeerConfig::load(privacy_peer).options["privacy-mode-impl-key"], "original");
 
         PeerConfig::set_trusted_device_v2(id, "test-credential".into(), PeerInfoSerde::default())
             .unwrap();
@@ -4829,13 +4916,17 @@ unrelated = "disk-sibling"
         let preserve = PeerDisplayOption::ALL
             .iter()
             .copied()
-            .filter(|&option| option != ShowRemoteCursor)
+            .filter(|&option| !matches!(option, ShowRemoteCursor | SyncInitClipboard))
             .collect::<Vec<_>>();
         config.store_preserving_display(id, &preserve).unwrap();
         assert_eq!(
             PeerConfig::explicit_display_option(id, ShowRemoteCursor)
                 .unwrap()
                 .as_deref(),
+            Some("Y")
+        );
+        assert_eq!(
+            PeerConfig::explicit_display_option(id, SyncInitClipboard).unwrap().as_deref(),
             Some("Y")
         );
         fs::write(&path, b"[invalid").unwrap();
@@ -4854,12 +4945,22 @@ unrelated = "disk-sibling"
 
         UserDefaultConfig::set_explicit_display_option(ZoomCursor, "Y".to_owned()).unwrap();
         UserDefaultConfig::set_explicit_display_option(TrackpadSpeed, "200".to_owned()).unwrap();
-        let explicit_seeds = [ZoomCursor, TrackpadSpeed, ShowQualityMonitor];
+        UserDefaultConfig::set_explicit_display_option(ViewOnly, "N".to_owned()).unwrap();
+        let explicit_seeds = [
+            ZoomCursor, TrackpadSpeed, ShowQualityMonitor, ViewOnly, SyncInitClipboard,
+        ];
         let seeded = || {
             assert_eq!(
                 PeerConfig::explicit_display_option(id, ZoomCursor).unwrap().as_deref(),
                 Some("Y")
             );
+        };
+        let check_session_seeds = || {
+            assert_eq!(
+                PeerConfig::explicit_display_option(id, ViewOnly).unwrap().as_deref(),
+                Some("N")
+            );
+            assert_eq!(PeerConfig::explicit_display_option(id, SyncInitClipboard).unwrap(), None);
         };
         let check_speed = || {
             let stored: toml::Table = try_load_path(path.clone()).unwrap();
@@ -4877,12 +4978,14 @@ unrelated = "disk-sibling"
             .unwrap();
         seeded();
         check_speed();
+        check_session_seeds();
         PeerConfig::remove(id);
         PeerConfig::set_trusted_device_v2_with_explicit_display_seeds(
             id, "test-credential".into(), PeerInfoSerde::default(), &explicit_seeds,
         ).unwrap();
         seeded();
         check_speed();
+        check_session_seeds();
         UserDefaultConfig::set_explicit_display_option(TrackpadSpeed, "300".to_owned()).unwrap();
         assert_eq!(PeerConfig::load(id).trackpad_speed, 200);
 
