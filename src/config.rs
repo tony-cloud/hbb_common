@@ -1921,29 +1921,167 @@ pub enum PeerDisplayOption {
     ViewStyle,
     ImageQuality,
     ShowRemoteCursor,
+    CollapseToolbar,
+    FollowRemoteCursor,
+    FollowRemoteWindow,
+    ZoomCursor,
+    ShowQualityMonitor,
+    ReverseMouseWheel,
+    SwapLeftRightMouse,
+    DisplaysAsIndividualWindows,
+    UseAllMyDisplaysForTheRemoteSession,
+    ScrollStyle,
+    EdgeScrollEdgeThickness,
+    TrackpadSpeed,
 }
 
 impl PeerDisplayOption {
-    pub const ALL: [Self; 3] = [Self::ViewStyle, Self::ImageQuality, Self::ShowRemoteCursor];
+    pub const ALL: [Self; 15] = [
+        Self::ViewStyle,
+        Self::ImageQuality,
+        Self::ShowRemoteCursor,
+        Self::CollapseToolbar,
+        Self::FollowRemoteCursor,
+        Self::FollowRemoteWindow,
+        Self::ZoomCursor,
+        Self::ShowQualityMonitor,
+        Self::ReverseMouseWheel,
+        Self::SwapLeftRightMouse,
+        Self::DisplaysAsIndividualWindows,
+        Self::UseAllMyDisplaysForTheRemoteSession,
+        Self::ScrollStyle,
+        Self::EdgeScrollEdgeThickness,
+        Self::TrackpadSpeed,
+    ];
 
     pub fn key(self) -> &'static str {
         match self {
             Self::ViewStyle => keys::OPTION_VIEW_STYLE,
             Self::ImageQuality => keys::OPTION_IMAGE_QUALITY,
             Self::ShowRemoteCursor => "show_remote_cursor",
+            Self::CollapseToolbar => keys::OPTION_COLLAPSE_TOOLBAR,
+            Self::FollowRemoteCursor => "follow_remote_cursor",
+            Self::FollowRemoteWindow => "follow_remote_window",
+            Self::ZoomCursor => keys::OPTION_ZOOM_CURSOR,
+            Self::ShowQualityMonitor => "show_quality_monitor",
+            Self::ReverseMouseWheel => keys::OPTION_REVERSE_MOUSE_WHEEL,
+            Self::SwapLeftRightMouse => keys::OPTION_SWAP_LEFT_RIGHT_MOUSE,
+            Self::DisplaysAsIndividualWindows => keys::OPTION_DISPLAYS_AS_INDIVIDUAL_WINDOWS,
+            Self::UseAllMyDisplaysForTheRemoteSession => {
+                keys::OPTION_USE_ALL_MY_DISPLAYS_FOR_THE_REMOTE_SESSION
+            }
+            Self::ScrollStyle => keys::OPTION_SCROLL_STYLE,
+            Self::EdgeScrollEdgeThickness => keys::OPTION_EDGE_SCROLL_EDGE_THICKNESS,
+            Self::TrackpadSpeed => keys::OPTION_TRACKPAD_SPEED,
+        }
+    }
+
+    pub fn is_nested(self) -> bool {
+        matches!(
+            self,
+            Self::CollapseToolbar | Self::ZoomCursor | Self::SwapLeftRightMouse
+        )
+    }
+
+    fn peer_key(self) -> &'static str {
+        match self {
+            Self::EdgeScrollEdgeThickness => "edge_scroll_edge_thickness",
+            _ => self.key(),
         }
     }
 
     fn peer_value(self, table: &toml::Table) -> Result<Option<&toml::Value>> {
-        let value = table.get(self.key());
+        let value = if self.is_nested() {
+            match table.get("options") {
+                Some(toml::Value::Table(options)) => options.get(self.peer_key()),
+                Some(_) => return Err(anyhow!("Invalid stored peer options")),
+                None => None,
+            }
+        } else {
+            table.get(self.peer_key())
+        };
         if value.is_some_and(|value| match self {
-            Self::ShowRemoteCursor => !value.is_bool(),
+            Self::ShowRemoteCursor
+            | Self::FollowRemoteCursor
+            | Self::FollowRemoteWindow
+            | Self::ShowQualityMonitor => !value.is_bool(),
+            Self::EdgeScrollEdgeThickness | Self::TrackpadSpeed => !value.is_integer(),
             _ => !value.is_str(),
         }) {
             return Err(anyhow!("Invalid stored display option {}", self.key()));
         }
         Ok(value)
     }
+
+    fn explicit_seed(self) -> Option<toml::Value> {
+        let fixed = OVERWRITE_DISPLAY_SETTINGS
+            .read()
+            .unwrap()
+            .get(self.key())
+            .cloned();
+        let is_fixed = fixed.is_some();
+        let value = match fixed {
+            Some(value) => Some(value),
+            None => match UserDefaultConfig::explicit_user_default_option(self.key()) {
+                Ok(value) => value,
+                Err(err) => {
+                    crate::throttled_log!(
+                        CONFIG_STORE_LOG_INTERVAL,
+                        warn,
+                        "Failed to read initial peer display preference {}: {err}",
+                        self.key()
+                    );
+                    None
+                }
+            },
+        };
+        let value = value?;
+        match self {
+            // Generic defaults use Y/N, while a peer's nested toggles use presence.
+            Self::CollapseToolbar | Self::ZoomCursor | Self::SwapLeftRightMouse => {
+                match value.as_str() {
+                    "Y" => Some("Y".into()),
+                    "N" | "" => Some("".into()),
+                    _ => None,
+                }
+            }
+            Self::FollowRemoteCursor | Self::FollowRemoteWindow | Self::ShowQualityMonitor => {
+                match value.as_str() {
+                    "Y" => Some(true.into()),
+                    "N" => Some(false.into()),
+                    "" if is_fixed => Some(false.into()),
+                    _ => None,
+                }
+            }
+            Self::ReverseMouseWheel
+            | Self::DisplaysAsIndividualWindows
+            | Self::UseAllMyDisplaysForTheRemoteSession => {
+                if is_fixed && value.is_empty() {
+                    Some("N".into())
+                } else {
+                    matches!(value.as_str(), "Y" | "N").then(|| value.into())
+                }
+            }
+            Self::ScrollStyle => matches!(value.as_str(), "scrollauto" | "scrollbar" | "scrolledge")
+                .then(|| value.into()),
+            Self::EdgeScrollEdgeThickness => value
+                .parse::<i64>()
+                .ok()
+                .filter(|v| (20..=150).contains(v))
+                .map(toml::Value::Integer),
+            Self::TrackpadSpeed => value
+                .parse::<i64>()
+                .ok()
+                .filter(|v| (10..=1000).contains(v))
+                .map(toml::Value::Integer),
+            Self::ViewStyle | Self::ImageQuality | Self::ShowRemoteCursor => None,
+        }
+    }
+}
+
+struct PeerDisplaySave<'a> {
+    preserve: &'a [PeerDisplayOption],
+    explicit_seeds: &'a [PeerDisplayOption],
 }
 
 impl PeerConfig {
@@ -1966,7 +2104,10 @@ impl PeerConfig {
                     }
                 }
                 if store {
-                    if let Err(err) = config.store_(id, Some(&PeerDisplayOption::ALL)) {
+                    if let Err(err) = config.store_(id, Some(PeerDisplaySave {
+                        preserve: &PeerDisplayOption::ALL,
+                        explicit_seeds: &[],
+                    })) {
                         crate::throttled_log!(
                             CONFIG_STORE_LOG_INTERVAL,
                             error,
@@ -2009,18 +2150,31 @@ impl PeerConfig {
         let _lock = PEER_CONFIG_WRITE_LOCK.lock().unwrap();
         let stored = try_load_path(Self::path(id))?;
         Ok(match option.peer_value(&stored)? {
+            Some(toml::Value::String(value)) if option.is_nested() => {
+                Some(if value.is_empty() { "N" } else { "Y" }.to_owned())
+            }
             Some(toml::Value::String(value)) if !value.is_empty() => Some(value.clone()),
             Some(toml::Value::Boolean(value)) => Some(if *value { "Y" } else { "N" }.to_owned()),
+            Some(toml::Value::Integer(value)) => Some(value.to_string()),
             _ => None,
         })
     }
 
     pub fn store_preserving_display(&self, id: &str, preserve: &[PeerDisplayOption]) -> Result<()> {
-        let _lock = CONFIG.read().unwrap();
-        self.store_(id, Some(preserve))
+        self.store_preserving_display_with_explicit_seeds(id, preserve, &[])
     }
 
-    fn store_(&self, id: &str, preserve: Option<&[PeerDisplayOption]>) -> Result<()> {
+    pub fn store_preserving_display_with_explicit_seeds(
+        &self,
+        id: &str,
+        preserve: &[PeerDisplayOption],
+        explicit_seeds: &[PeerDisplayOption],
+    ) -> Result<()> {
+        let _lock = CONFIG.read().unwrap();
+        self.store_(id, Some(PeerDisplaySave { preserve, explicit_seeds }))
+    }
+
+    fn store_(&self, id: &str, display: Option<PeerDisplaySave<'_>>) -> Result<()> {
         let mut config = self.clone();
         config.password =
             encrypt_vec_or_original(&config.password, PASSWORD_ENC_VERSION, ENCRYPT_MAX_LEN);
@@ -2032,14 +2186,14 @@ impl PeerConfig {
         let _lock = PEER_CONFIG_WRITE_LOCK.lock().unwrap();
         let path = Self::path(id);
         // A stale settings snapshot must not overwrite a newly issued credential.
-        if let Some(preserve) = preserve {
-            let stored: toml::Table = try_load_path(path.clone())?;
-            config.trusted_device_v2 = match stored.get("trusted_device_v2") {
+        if let Some(display) = display {
+            let stored = Self::read_display_config(&path)?;
+            config.trusted_device_v2 = match stored.as_ref().and_then(|table| table.get("trusted_device_v2")) {
                 Some(toml::Value::String(value)) => value.clone(),
                 Some(_) => return Err(anyhow!("Invalid stored peer credential")),
                 None => String::new(),
             };
-            Self::store_display_config(path, config, &stored, preserve)?;
+            Self::store_display_config(path, config, stored.as_ref(), display)?;
         } else {
             config.trusted_device_v2 =
                 try_load_path_for_store::<Self>(path.clone())?.trusted_device_v2;
@@ -2051,23 +2205,67 @@ impl PeerConfig {
         Ok(())
     }
 
+    fn read_display_config(path: &std::path::Path) -> Result<Option<toml::Table>> {
+        match confy::load_path(path) {
+            Ok(table) => Ok(Some(table)),
+            Err(confy::ConfyError::GeneralLoadError(err))
+                if err.kind() == std::io::ErrorKind::NotFound =>
+            {
+                Ok(None)
+            }
+            Err(confy::ConfyError::BadTomlData(_)) => Err(anyhow!("Invalid peer configuration file")),
+            Err(err) => Err(err.into()),
+        }
+    }
+
     fn store_display_config(
         path: PathBuf,
         config: Self,
-        stored: &toml::Table,
-        preserve: &[PeerDisplayOption],
+        stored: Option<&toml::Table>,
+        display: PeerDisplaySave<'_>,
     ) -> Result<()> {
         let mut outgoing = toml::Value::try_from(config)?;
         let table = outgoing
             .as_table_mut()
             .ok_or_else(|| anyhow!("Invalid serialized peer configuration"))?;
-        for &option in preserve {
-            match option.peer_value(stored)? {
+        for &option in display.preserve {
+            let value = match stored {
+                Some(stored) => option.peer_value(stored)?.cloned(),
+                None if option.is_nested() => match option.explicit_seed() {
+                    Some(seed) => Some(seed),
+                    // A shipped fallback must still yield to a managed default.
+                    None if display.explicit_seeds.contains(&option) => None,
+                    None => option
+                        .peer_value(table)?
+                        .filter(|value| value.as_str().is_some_and(|value| !value.is_empty()))
+                        .cloned(),
+                },
+                None => match option {
+                    PeerDisplayOption::ViewStyle
+                    | PeerDisplayOption::ImageQuality
+                    | PeerDisplayOption::ShowRemoteCursor => None,
+                    _ if display.explicit_seeds.contains(&option) => option.explicit_seed(),
+                    _ => option.peer_value(table)?.cloned(),
+                },
+            };
+            let destination = if option.is_nested() {
+                if value.is_none() && !table.contains_key("options") {
+                    continue;
+                }
+                table
+                    .entry("options")
+                    .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+                    .as_table_mut()
+                    .ok_or_else(|| anyhow!("Invalid serialized peer options"))?
+            } else {
+                &mut *table
+            };
+            match value {
                 Some(value) => {
-                    table.insert(option.key().to_owned(), value.clone());
+                    destination.insert(option.peer_key().to_owned(), value);
                 }
                 None => {
-                    table.remove(option.key());
+                    destination.remove(option.peer_key());
                 }
             }
         }
@@ -2085,28 +2283,30 @@ impl PeerConfig {
         value: String,
         info: PeerInfoSerde,
     ) -> crate::ResultType<()> {
+        Self::set_trusted_device_v2_with_explicit_display_seeds(id, value, info, &[])
+    }
+
+    pub fn set_trusted_device_v2_with_explicit_display_seeds(
+        id: &str,
+        value: String,
+        info: PeerInfoSerde,
+        explicit_seeds: &[PeerDisplayOption],
+    ) -> crate::ResultType<()> {
         let _lock = PEER_CONFIG_WRITE_LOCK.lock().unwrap();
         let path = Self::path(id);
-        let (mut config, stored) = match confy::load_path::<toml::Table>(&path) {
-            Ok(table) => {
-                let config = toml::Value::Table(table.clone())
-                    .try_into::<Self>()
-                    .map_err(|_| anyhow!("Invalid peer configuration file"))?;
-                (config, table)
-            }
-            Err(confy::ConfyError::GeneralLoadError(err))
-                if err.kind() == std::io::ErrorKind::NotFound =>
-            {
-                (Self::default(), toml::Table::new())
-            }
-            Err(confy::ConfyError::BadTomlData(_)) => {
-                return Err(anyhow!("Invalid peer configuration file"));
-            }
-            Err(err) => return Err(err.into()),
+        let stored = Self::read_display_config(&path)?;
+        let mut config = match &stored {
+            Some(table) => toml::Value::Table(table.clone())
+                .try_into::<Self>()
+                .map_err(|_| anyhow!("Invalid peer configuration file"))?,
+            None => Self::default(),
         };
         config.trusted_device_v2 = value;
         config.info = info;
-        Self::store_display_config(path, config, &stored, &PeerDisplayOption::ALL)
+        Self::store_display_config(path, config, stored.as_ref(), PeerDisplaySave {
+            preserve: &PeerDisplayOption::ALL,
+            explicit_seeds,
+        })
     }
 
     pub fn remove(id: &str) {
@@ -4294,18 +4494,84 @@ mod tests {
 
     #[test]
     fn peer_display_absence_survives_settings_and_credential_saves() {
-        use PeerDisplayOption::{ImageQuality, ShowRemoteCursor, ViewStyle};
+        use PeerDisplayOption::{
+            ImageQuality, ShowQualityMonitor, ShowRemoteCursor, TrackpadSpeed, ViewStyle, ZoomCursor,
+        };
 
+        struct RestoreProfile(String, (UserDefaultConfig, Instant), PathBuf, Option<String>);
+        impl Drop for RestoreProfile {
+            fn drop(&mut self) {
+                *APP_NAME.write().unwrap() = std::mem::take(&mut self.0);
+                *USER_DEFAULT_CONFIG.write().unwrap() = self.1.clone();
+                let mut fixed = OVERWRITE_DISPLAY_SETTINGS.write().unwrap();
+                if let Some(value) = self.3.take() {
+                    fixed.insert(ShowQualityMonitor.key().to_owned(), value);
+                } else {
+                    fixed.remove(ShowQualityMonitor.key());
+                }
+                if self.2.exists() {
+                    fs::remove_dir_all(&self.2).unwrap();
+                }
+            }
+        }
         let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
+        let unique = crate::uuid::Uuid::new_v4().simple().to_string();
+        let old_app = std::mem::replace(
+            &mut *APP_NAME.write().unwrap(),
+            format!("TcDeskPeerDisplayTest-{unique}"),
+        );
         let id = "test-managed-display-peer";
         let path = PeerConfig::path(id);
-        let _restore = ConfigFileRestoreGuard::new(path.clone());
+        let profile = path
+            .ancestors()
+            .skip(1)
+            .find(|dir| {
+                dir.file_name()
+                    .is_some_and(|name| name.to_string_lossy().contains(&unique))
+            })
+            .unwrap();
+        let _restore = RestoreProfile(
+            old_app,
+            USER_DEFAULT_CONFIG.read().unwrap().clone(),
+            profile.to_path_buf(),
+            OVERWRITE_DISPLAY_SETTINGS
+                .write()
+                .unwrap()
+                .insert(ShowQualityMonitor.key().to_owned(), String::new()),
+        );
+        *USER_DEFAULT_CONFIG.write().unwrap() = (UserDefaultConfig::default(), Instant::now());
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, "image_quality = \"balanced\"\nview_style = \"\"\n").unwrap();
+        fs::write(
+            &path,
+            "image_quality = \"balanced\"\nview_style = \"\"\nfollow_remote_window = false\n\
+             edge_scroll_edge_thickness = 100\ntrackpad-speed = 100\n\
+             [options]\nzoom-cursor = \"\"\nswap-left-right-mouse = \"N\"\nneighbor = \"keep\"\n",
+        )
+        .unwrap();
         let verify_display = || {
             let stored: toml::Table = try_load_path(path.clone()).unwrap();
             assert_eq!(stored["view_style"].as_str(), Some(""));
             assert!(!stored.contains_key("show_remote_cursor"));
+            assert!(!stored.contains_key("follow_remote_cursor"));
+            assert_eq!(stored["follow_remote_window"].as_bool(), Some(false));
+            assert_eq!(stored["edge_scroll_edge_thickness"].as_integer(), Some(100));
+            assert_eq!(stored["trackpad-speed"].as_integer(), Some(100));
+            assert!(!stored["options"]
+                .as_table()
+                .unwrap()
+                .contains_key("collapse_toolbar"));
+            assert_eq!(stored["options"]["zoom-cursor"].as_str(), Some(""));
+            assert_eq!(
+                stored["options"]["swap-left-right-mouse"].as_str(),
+                Some("N")
+            );
+            assert_eq!(
+                PeerConfig::explicit_display_option(id, PeerDisplayOption::SwapLeftRightMouse)
+                    .unwrap()
+                    .as_deref(),
+                Some("Y")
+            );
+            assert_eq!(stored["options"]["neighbor"].as_str(), Some("keep"));
             assert_eq!(
                 PeerConfig::explicit_display_option(id, ImageQuality)
                     .unwrap()
@@ -4321,6 +4587,11 @@ mod tests {
         let mut config = PeerConfig::load(id);
         config.show_remote_cursor.v = true;
         config.image_quality = "best".to_owned();
+        config.follow_remote_window.v = true;
+        config.edge_scroll_edge_thickness = 120;
+        config.trackpad_speed = 300;
+        config.options.insert("collapse_toolbar".into(), "Y".into());
+        config.options.remove("zoom-cursor");
         config.options.insert("example-option".into(), "Y".into());
         config
             .store_preserving_display(id, &PeerDisplayOption::ALL)
@@ -4347,9 +4618,12 @@ mod tests {
         assert!(repaired["password"].as_array().unwrap().len() > 3);
         verify_display();
 
-        config
-            .store_preserving_display(id, &[ViewStyle, ImageQuality])
-            .unwrap();
+        let preserve = PeerDisplayOption::ALL
+            .iter()
+            .copied()
+            .filter(|&option| option != ShowRemoteCursor)
+            .collect::<Vec<_>>();
+        config.store_preserving_display(id, &preserve).unwrap();
         assert_eq!(
             PeerConfig::explicit_display_option(id, ShowRemoteCursor)
                 .unwrap()
@@ -4363,11 +4637,74 @@ mod tests {
         PeerConfig::remove(id);
         PeerConfig::set_trusted_device_v2(id, "test-credential".into(), PeerInfoSerde::default())
             .unwrap();
-        assert_eq!(PeerConfig::load(id).options, PeerConfig::default().options);
-        let new_peer: toml::Table = try_load_path(path).unwrap();
-        assert!(PeerDisplayOption::ALL
+        assert!([ViewStyle, ImageQuality, ShowRemoteCursor, ZoomCursor]
             .iter()
-            .all(|option| !new_peer.contains_key(option.key())));
+            .all(|&option| PeerConfig::explicit_display_option(id, option)
+                .unwrap()
+                .is_none()));
+        assert_eq!(PeerConfig::explicit_display_option(id, TrackpadSpeed).unwrap().as_deref(), Some("100"));
+
+        UserDefaultConfig::set_explicit_display_option(ZoomCursor, "Y".to_owned()).unwrap();
+        UserDefaultConfig::set_explicit_display_option(TrackpadSpeed, "200".to_owned()).unwrap();
+        let explicit_seeds = [ZoomCursor, TrackpadSpeed, ShowQualityMonitor];
+        let seeded = || {
+            assert_eq!(
+                PeerConfig::explicit_display_option(id, ZoomCursor).unwrap().as_deref(),
+                Some("Y")
+            );
+        };
+        let check_speed = || {
+            let stored: toml::Table = try_load_path(path.clone()).unwrap();
+            assert_eq!(stored["trackpad-speed"].as_integer(), Some(200));
+            assert_eq!(stored[ShowQualityMonitor.key()].as_bool(), Some(false));
+        };
+        PeerConfig::remove(id);
+        PeerConfig::load(id)
+            .store_preserving_display(id, &PeerDisplayOption::ALL)
+            .unwrap();
+        check_speed();
+        PeerConfig::remove(id);
+        PeerConfig::load(id)
+            .store_preserving_display_with_explicit_seeds(id, &PeerDisplayOption::ALL, &explicit_seeds)
+            .unwrap();
+        seeded();
+        check_speed();
+        PeerConfig::remove(id);
+        PeerConfig::set_trusted_device_v2_with_explicit_display_seeds(
+            id, "test-credential".into(), PeerInfoSerde::default(), &explicit_seeds,
+        ).unwrap();
+        seeded();
+        check_speed();
+        UserDefaultConfig::set_explicit_display_option(TrackpadSpeed, "300".to_owned()).unwrap();
+        assert_eq!(PeerConfig::load(id).trackpad_speed, 200);
+
+        fs::write(&path, b"").unwrap();
+        PeerConfig::load(id)
+            .store_preserving_display_with_explicit_seeds(id, &PeerDisplayOption::ALL, &[ZoomCursor])
+            .unwrap();
+        assert_eq!(PeerConfig::explicit_display_option(id, ZoomCursor).unwrap(), None);
+
+        UserDefaultConfig::set_explicit_user_default_option(ZoomCursor.key(), String::new())
+            .unwrap();
+        PeerConfig::remove(id);
+        PeerConfig::load(id)
+            .store_preserving_display_with_explicit_seeds(id, &PeerDisplayOption::ALL, &[ZoomCursor])
+            .unwrap();
+        let stored: toml::Table = try_load_path(path.clone()).unwrap();
+        assert_eq!(stored["options"][ZoomCursor.key()].as_str(), Some(""));
+
+        UserDefaultConfig::set_explicit_display_option(ZoomCursor, String::new()).unwrap();
+        UserDefaultConfig::set_explicit_display_option(TrackpadSpeed, String::new()).unwrap();
+        PeerConfig::remove(id);
+        let mut config = PeerConfig::default();
+        config.options.insert(ZoomCursor.key().to_owned(), "Y".to_owned());
+        config.store_preserving_display(id, &PeerDisplayOption::ALL).unwrap();
+        seeded();
+        PeerConfig::remove(id);
+        config.store_preserving_display_with_explicit_seeds(id, &PeerDisplayOption::ALL, &explicit_seeds)
+            .unwrap();
+        assert_eq!(PeerConfig::explicit_display_option(id, ZoomCursor).unwrap(), None);
+        assert_eq!(PeerConfig::explicit_display_option(id, TrackpadSpeed).unwrap(), None);
     }
 
     #[test]
