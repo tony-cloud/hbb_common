@@ -2495,6 +2495,22 @@ impl LocalConfig {
         Self::load().options.remove(k)
     }
 
+    pub fn get_cached_explicit_option(k: &str) -> Option<String> {
+        LOCAL_CONFIG.read().unwrap().options.get(k).cloned()
+    }
+
+    /// Refresh this process after another desktop window saved the preference.
+    pub fn reload_explicit_option(k: &str) -> crate::ResultType<()> {
+        let mut cached = LOCAL_CONFIG.write().unwrap();
+        let mut stored: Self = try_load_path(Config::file_("_local"))?;
+        if let Some(value) = stored.options.remove(k) {
+            cached.options.insert(k.to_owned(), value);
+        } else {
+            cached.options.remove(k);
+        }
+        Ok(())
+    }
+
     /// Preserve an explicit user choice even when it matches a shipped default.
     pub fn set_explicit_option(k: String, value: String) -> crate::ResultType<()> {
         if OVERWRITE_LOCAL_SETTINGS.read().unwrap().contains_key(&k) {
@@ -2550,6 +2566,10 @@ impl LocalConfig {
             k,
         )
         .unwrap_or_default()
+    }
+
+    pub fn get_explicit_flutter_option(k: &str) -> Option<String> {
+        Self::load().ui_flutter.remove(k)
     }
 
     pub fn set_flutter_option(k: String, v: String) {
@@ -3798,6 +3818,75 @@ mod tests {
         assert_eq!(LocalConfig::get_option("other-window"), "edited");
         DEFAULT_LOCAL_SETTINGS.write().unwrap().remove(key);
         *LOCAL_CONFIG.write().unwrap() = cached;
+    }
+
+    #[test]
+    fn managed_desktop_raw_preferences_survive_an_unrelated_save() {
+        struct RestoreProfile {
+            app_name: String,
+            cached: LocalConfig,
+            directory: Option<PathBuf>,
+        }
+        impl Drop for RestoreProfile {
+            fn drop(&mut self) {
+                *APP_NAME.write().unwrap() = std::mem::take(&mut self.app_name);
+                *LOCAL_CONFIG.write().unwrap() = std::mem::take(&mut self.cached);
+                if let Some(directory) = self.directory.take() {
+                    fs::remove_dir_all(directory).unwrap();
+                }
+            }
+        }
+
+        let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
+        let id = crate::uuid::Uuid::new_v4().simple().to_string();
+        let mut restore = RestoreProfile {
+            cached: LOCAL_CONFIG.read().unwrap().clone(),
+            app_name: std::mem::replace(
+                &mut *APP_NAME.write().unwrap(),
+                format!("TcDeskDesktopPolicyTest-{id}"),
+            ),
+            directory: None,
+        };
+        let path = Config::file_("_local");
+        let directory = path
+            .ancestors()
+            .skip(1)
+            .find(|dir| {
+                dir.file_name()
+                    .is_some_and(|name| name.to_string_lossy().contains(&id))
+            })
+            .unwrap();
+        assert!(directory.is_absolute());
+        fs::create_dir_all(directory.parent().unwrap()).unwrap();
+        fs::create_dir(directory).unwrap();
+        restore.directory = Some(directory.to_path_buf());
+        eprintln!("Desktop policy config test profile: {}", directory.display());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        store_path(path.clone(), &LocalConfig::default()).unwrap();
+        let lang = keys::OPTION_LANGUAGE;
+        let sort = "peer-sorting";
+        let card = "peer-card-ui-type";
+        assert_eq!(LocalConfig::get_explicit_flutter_option(card), None);
+        LocalConfig::set_explicit_option(lang.into(), String::new()).unwrap();
+        LocalConfig::set_flutter_option(sort.into(), "Status".into());
+        LocalConfig::set_option("unrelated".into(), "saved".into());
+        assert_eq!(LocalConfig::get_explicit_option(lang).as_deref(), Some(""));
+        assert_eq!(
+            LocalConfig::get_explicit_flutter_option(sort).as_deref(),
+            Some("Status")
+        );
+        assert_eq!(LocalConfig::get_explicit_flutter_option(card), None);
+
+        let mut other = LocalConfig::load();
+        other.options.insert(lang.into(), "de".into());
+        store_path(path.clone(), &other).unwrap();
+        let before = fs::read(path).unwrap();
+        LocalConfig::reload_explicit_option(lang).unwrap();
+        assert_eq!(
+            LocalConfig::get_cached_explicit_option(lang).as_deref(),
+            Some("de")
+        );
+        assert_eq!(fs::read(Config::file_("_local")).unwrap(), before);
     }
 
     #[test]
