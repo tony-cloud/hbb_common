@@ -530,19 +530,9 @@ impl Config2 {
     }
 
     fn store(&self) {
-        let mut config = self.clone();
-        let stored = match try_load_path_for_store::<Self>(Self::file()) {
-            Ok(mut stored) => {
-                if stored.trusted_devices_v2().is_err() {
-                    crate::throttled_log!(
-                        CONFIG_STORE_LOG_INTERVAL,
-                        warn,
-                        "Invalid trusted-device grants field; saving settings without V2 trust credentials"
-                    );
-                    stored.trusted_devices_v2 = None;
-                }
-                stored
-            }
+        let path = Self::file();
+        let stored = match try_load_path_for_store::<Self>(path.clone()) {
+            Ok(stored) => stored,
             Err(err) => {
                 crate::throttled_log!(
                     CONFIG_STORE_LOG_INTERVAL,
@@ -553,6 +543,21 @@ impl Config2 {
                 return;
             }
         };
+        if let Err(err) = self.store_with_existing(path, stored) {
+            log::error!("Failed to store 2 config: {err}");
+        }
+    }
+
+    fn store_with_existing(&self, path: PathBuf, mut stored: Self) -> crate::ResultType<()> {
+        let mut config = self.clone();
+        if stored.trusted_devices_v2().is_err() {
+            crate::throttled_log!(
+                CONFIG_STORE_LOG_INTERVAL,
+                warn,
+                "Invalid trusted-device grants field; saving settings without V2 trust credentials"
+            );
+            stored.trusted_devices_v2 = None;
+        }
         // Ordinary settings must not restore grants from a stale snapshot.
         config.trusted_devices_v2 = stored.trusted_devices_v2;
         config.trusted_devices = stored.trusted_devices;
@@ -568,7 +573,7 @@ impl Config2 {
         }
         config.unlock_pin =
             keep_encrypted_storage_if_plaintext_unchanged(&config.unlock_pin, &stored.unlock_pin);
-        Config::store_(&config, "2");
+        store_path(path, config)
     }
 
     pub fn get_trusted_devices_v2() -> crate::ResultType<String> {
@@ -660,6 +665,47 @@ impl Config2 {
         *current = incoming;
         current.store();
         true
+    }
+
+    pub fn set_preserving_stored_keys(
+        mut incoming: Self,
+        preserved_keys: &[&str],
+        stored_keys: &[&str],
+    ) -> crate::ResultType<bool> {
+        Self::update_with_stored_keys(stored_keys, |current| {
+            current.preserve_keys(&mut incoming.options, preserved_keys);
+            current.preserve_keys(&mut incoming.options, stored_keys);
+            incoming
+        })
+    }
+
+    fn update_with_stored_keys(
+        keys: &[&str],
+        update: impl FnOnce(&Self) -> Self,
+    ) -> crate::ResultType<bool> {
+        let mut current = CONFIG2.write().unwrap();
+        let path = Self::file();
+        // Another process may have saved a preference since this process loaded Config2.
+        let mut raw: toml::Table = try_load_path(path.clone())?;
+        let options = raw
+            .remove("options")
+            .map(|value| value.try_into::<HashMap<String, String>>())
+            .transpose()
+            .map_err(|_| anyhow!("Invalid Config2 options"))?
+            .unwrap_or_default();
+        let stored = Self {
+            options,
+            ..toml::Value::Table(raw).try_into()?
+        };
+        let mut latest = current.clone();
+        stored.preserve_keys(&mut latest.options, keys);
+        let updated = update(&latest);
+        let changed = latest != updated;
+        if changed {
+            updated.store_with_existing(path, stored)?;
+        }
+        *current = updated;
+        Ok(changed)
     }
 
     fn preserve_keys(&self, options: &mut HashMap<String, String>, preserved_keys: &[&str]) {
@@ -1394,6 +1440,16 @@ impl Config {
         res
     }
 
+    /// Keep selected keys explicit in the writable map, including their absence.
+    pub fn get_options_with_explicit_keys(keys: &[&str]) -> HashMap<String, String> {
+        let mut options = DEFAULT_SETTINGS.read().unwrap().clone();
+        let current = CONFIG2.read().unwrap();
+        options.extend(current.options.clone());
+        options.extend(OVERWRITE_SETTINGS.read().unwrap().clone());
+        current.preserve_keys(&mut options, keys);
+        options
+    }
+
     #[inline]
     fn purify_options(v: &mut HashMap<String, String>) {
         v.retain(|k, v| is_option_can_save(&OVERWRITE_SETTINGS, k, &DEFAULT_SETTINGS, v));
@@ -1423,6 +1479,20 @@ impl Config {
         }
     }
 
+    pub fn set_options_preserving_stored_keys(
+        mut options: HashMap<String, String>,
+        preserved_keys: &[&str],
+        stored_keys: &[&str],
+    ) -> crate::ResultType<()> {
+        Self::purify_options(&mut options);
+        Config2::update_with_stored_keys(stored_keys, |current| {
+            current.preserve_keys(&mut options, preserved_keys);
+            current.preserve_keys(&mut options, stored_keys);
+            Config2 { options, ..current.clone() }
+        })?;
+        Ok(())
+    }
+
     pub fn get_option(k: &str) -> String {
         get_or(
             &OVERWRITE_SETTINGS,
@@ -1431,6 +1501,31 @@ impl Config {
             k,
         )
         .unwrap_or_default()
+    }
+
+    pub fn get_explicit_option(key: &str) -> Option<String> {
+        CONFIG2.read().unwrap().options.get(key).cloned()
+    }
+
+    /// Save an explicit option, including a value equal to a shipped default.
+    pub fn set_explicit_option(
+        key: &str,
+        value: Option<String>,
+        stored_keys: &[&str],
+    ) -> crate::ResultType<()> {
+        if OVERWRITE_SETTINGS.read().unwrap().contains_key(key) {
+            return Ok(());
+        }
+        Config2::update_with_stored_keys(stored_keys, |current| {
+            let mut updated = current.clone();
+            if let Some(value) = value {
+                updated.options.insert(key.to_owned(), value);
+            } else {
+                updated.options.remove(key);
+            }
+            updated
+        })?;
+        Ok(())
     }
 
     pub fn get_bool_option(k: &str) -> bool {
@@ -3788,6 +3883,80 @@ mod tests {
         assert_eq!(incoming["present"], "local");
         assert!(!incoming.contains_key("absent"));
         assert_eq!(incoming["editable"], "changed");
+    }
+
+    #[test]
+    fn managed_host_config_preserves_raw_values_across_options_and_service_sync() {
+        struct Restore {
+            app: String,
+            config: Config2,
+            directory: PathBuf,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                *APP_NAME.write().unwrap() = std::mem::take(&mut self.app);
+                *CONFIG2.write().unwrap() = std::mem::take(&mut self.config);
+                fs::remove_dir_all(&self.directory).unwrap();
+            }
+        }
+
+        let _lock = CONFIG_STATE_TEST_LOCK.lock().unwrap();
+        let id = crate::uuid::Uuid::new_v4().simple().to_string();
+        let app = std::mem::replace(
+            &mut *APP_NAME.write().unwrap(),
+            format!("TcDeskHostPolicyTest-{id}"),
+        );
+        let path = Config2::file();
+        let directory = path.ancestors().skip(1).find(|dir| {
+            dir.file_name().is_some_and(|name| name.to_string_lossy().contains(&id))
+        }).unwrap();
+        assert!(directory.is_absolute());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let _restore = Restore {
+            app,
+            config: std::mem::take(&mut *CONFIG2.write().unwrap()),
+            directory: directory.to_owned(),
+        };
+
+        let present = "enable-abr";
+        let absent = "allow-remove-wallpaper";
+        let keys = &[present, absent];
+        Config::set_explicit_option(present, Some("Y".into()), keys).unwrap();
+        assert_eq!(Config::get_explicit_option(present).as_deref(), Some("Y"));
+        assert_eq!(Config::get_explicit_option(absent), None);
+        let incoming = HashMap::from([
+            (present.into(), "N".into()),
+            (absent.into(), "Y".into()),
+            ("unrelated".into(), "updated".into()),
+        ]);
+        // Simulate another process creating a cached Config2 before the host saved "Y".
+        CONFIG2.write().unwrap().options.remove(present);
+        Config::set_options_preserving_stored_keys(incoming.clone(), &[], keys).unwrap();
+        assert_eq!(Config::get_options_with_explicit_keys(keys)[present], "Y");
+        assert_eq!(Config::get_option("unrelated"), "updated");
+        let active_user = Config2::get();
+        let mut login_screen = Config2 { options: incoming, ..Config2::default() };
+        Config2::set_preserving_stored_keys(login_screen.clone(), &[], keys).unwrap();
+        let saved = Config2::load();
+        assert_eq!(saved.options.get(present).map(String::as_str), Some("Y"));
+        assert!(!saved.options.contains_key(absent));
+
+        login_screen.options.remove(present);
+        login_screen.options.insert("unrelated".into(), "root-profile".into());
+        Config2::set(login_screen);
+        assert!(Config2::set_preserving_stored_keys(active_user, &[], keys).unwrap());
+        let saved = Config2::load();
+        assert!(!saved.options.contains_key(present));
+        assert_eq!(saved.options.get(absent).map(String::as_str), Some("Y"));
+        assert_eq!(saved.options["unrelated"], "updated");
+
+        for malformed in ["invalid TOML !", "[options]\nenable-abr = 'Y'\nsibling = 1\n"] {
+            fs::write(&path, malformed).unwrap();
+            assert!(Config::set_explicit_option(present, Some("Y".into()), keys).is_err());
+            assert!(Config::set_options_preserving_stored_keys(HashMap::new(), &[], keys).is_err());
+            assert!(Config2::set_preserving_stored_keys(Config2::default(), &[], keys).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), malformed);
+        }
     }
 
     #[test]
