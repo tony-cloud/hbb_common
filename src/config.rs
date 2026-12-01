@@ -1533,6 +1533,27 @@ impl Config {
         CONFIG2.read().unwrap().options.get(key).cloned()
     }
 
+    /// Refresh a cached option or its absence from disk using the usual Config2 initialization.
+    pub fn reload_explicit_option(key: &str) -> crate::ResultType<()> {
+        let mut current = CONFIG2.write().unwrap();
+        let mut raw: toml::Table = try_load_path(Config2::file())?;
+        let value = match raw.remove("options") {
+            Some(toml::Value::Table(mut options)) => options.remove(key),
+            Some(_) => return Err(anyhow!("Invalid Config2 options")),
+            None => None,
+        };
+        match value {
+            Some(toml::Value::String(value)) => {
+                current.options.insert(key.to_owned(), value);
+            }
+            Some(_) => return Err(anyhow!("Invalid Config2 option value")),
+            None => {
+                current.options.remove(key);
+            }
+        }
+        Ok(())
+    }
+
     /// Save an explicit option, including a value equal to a shipped default.
     pub fn set_explicit_option(
         key: &str,
@@ -4343,6 +4364,82 @@ mod tests {
             assert!(Config2::set_preserving_stored_keys(Config2::default(), &[], keys).is_err());
             assert_eq!(fs::read_to_string(&path).unwrap(), malformed);
         }
+    }
+
+    #[test]
+    fn reloaded_config2_leaf_survives_a_later_legacy_save() {
+        struct Restore {
+            app: String,
+            config: Config2,
+            directory: PathBuf,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                *APP_NAME.write().unwrap() = std::mem::take(&mut self.app);
+                *CONFIG2.write().unwrap() = std::mem::take(&mut self.config);
+                fs::remove_dir_all(&self.directory).unwrap();
+            }
+        }
+
+        let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
+        let id = crate::uuid::Uuid::new_v4().simple().to_string();
+        let app = std::mem::replace(
+            &mut *APP_NAME.write().unwrap(),
+            format!("TcDeskReloadLeafTest-{id}"),
+        );
+        let path = Config2::file();
+        let directory = path
+            .ancestors()
+            .skip(1)
+            .find(|dir| {
+                dir.file_name()
+                    .is_some_and(|name| name.to_string_lossy().contains(&id))
+            })
+            .unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let _restore = Restore {
+            app,
+            config: std::mem::take(&mut *CONFIG2.write().unwrap()),
+            directory: directory.to_owned(),
+        };
+
+        let key = "allow-auto-record-incoming";
+        for (cached, disk) in [("Y", Some("N")), ("Y", None), ("N", Some("Y"))] {
+            let mut raw = "# Synthetic Config2\n[options]\n".to_owned();
+            if let Some(value) = disk {
+                raw.push_str(&format!("{key} = '{value}'\n"));
+            }
+            fs::write(&path, &raw).unwrap();
+            {
+                let mut current = CONFIG2.write().unwrap();
+                current.options.insert(key.into(), cached.into());
+                current.options.remove("stop-service");
+                current.trusted_devices_v2 = Some(toml::Value::Float(f64::NAN));
+            }
+            Config::reload_explicit_option(key).unwrap();
+            assert_eq!(Config::get_explicit_option(key).as_deref(), disk);
+            assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+
+            Config::set_option("stop-service".into(), "Y".into());
+            let saved = Config2::load();
+            assert_eq!(
+                saved.options.get("stop-service").map(String::as_str),
+                Some("Y")
+            );
+            assert_eq!(saved.options.get(key).map(String::as_str), disk);
+        }
+
+        let raw = format!("[options]\n{key} = 'N'\nfuture = 1\n");
+        fs::write(&path, &raw).unwrap();
+        Config::reload_explicit_option(key).unwrap();
+        assert_eq!(Config::get_explicit_option(key).as_deref(), Some("N"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+
+        let raw = format!("[options]\n{key} = 1\n");
+        fs::write(&path, &raw).unwrap();
+        assert!(Config::reload_explicit_option(key).is_err());
+        assert_eq!(Config::get_explicit_option(key).as_deref(), Some("N"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), raw);
     }
 
     #[test]
