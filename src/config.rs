@@ -803,6 +803,32 @@ pub fn store_path<T: serde::Serialize>(path: PathBuf, cfg: T) -> crate::ResultTy
     }
 }
 
+fn store_config2_table(path: &Path, table: &toml::Table) -> crate::ResultType<()> {
+    // confy's TOML serializer requires scalar values before tables. The raw
+    // Config2 map includes fields from other versions in arbitrary order.
+    let data = toml::to_string_pretty(table)?;
+    let parent = path.parent().ok_or_else(|| anyhow!("Invalid Config2 file path"))?;
+    fs::create_dir_all(parent)?;
+    let temporary = path.with_extension(format!("{}.tmp", crate::uuid::Uuid::new_v4().simple()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temporary)?;
+    let written = file.write_all(data.as_bytes()).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = written.and_then(|()| fs::rename(&temporary, path)) {
+        if let Err(cleanup) = fs::remove_file(&temporary) {
+            log::warn!("Could not remove incomplete Config2 file: {cleanup}");
+        }
+        return Err(error.into());
+    }
+    Ok(())
+}
+
 impl Config {
     fn load_<T: serde::Serialize + serde::de::DeserializeOwned + Default + std::fmt::Debug>(
         suffix: &str,
@@ -1525,6 +1551,50 @@ impl Config {
             }
             updated
         })?;
+        Ok(())
+    }
+
+    /// Update one Config2 option without serializing the other cached settings.
+    pub fn write_explicit_option_leaf(key: &str, value: Option<&str>) -> crate::ResultType<()> {
+        if OVERWRITE_SETTINGS.read().unwrap().contains_key(key) {
+            return Err(anyhow!("Configuration option is fixed"));
+        }
+        let mut current = CONFIG2.write().unwrap();
+        let path = Config2::file();
+        let mut saved: toml::Table = try_load_path(path.clone())?;
+        let changed = match (saved.get_mut("options"), value) {
+            (Some(options), value) => {
+                let options = options
+                    .as_table_mut()
+                    .ok_or_else(|| anyhow!("Invalid Config2 options"))?;
+                match value {
+                    Some(value) => {
+                        if options.get(key).and_then(toml::Value::as_str) == Some(value) {
+                            false
+                        } else {
+                            options.insert(key.to_owned(), toml::Value::String(value.to_owned()));
+                            true
+                        }
+                    }
+                    None => options.remove(key).is_some(),
+                }
+            }
+            (None, Some(value)) => {
+                let mut options = toml::Table::new();
+                options.insert(key.to_owned(), toml::Value::String(value.to_owned()));
+                saved.insert("options".into(), toml::Value::Table(options));
+                true
+            }
+            (None, None) => false,
+        };
+        if changed {
+            store_config2_table(&path, &saved)?;
+        }
+        if let Some(value) = value {
+            current.options.insert(key.to_owned(), value.to_owned());
+        } else {
+            current.options.remove(key);
+        }
         Ok(())
     }
 
@@ -4209,6 +4279,91 @@ mod tests {
             assert!(Config2::set_preserving_stored_keys(Config2::default(), &[], keys).is_err());
             assert_eq!(fs::read_to_string(&path).unwrap(), malformed);
         }
+    }
+
+    #[test]
+    fn explicit_config2_leaf_preserves_fresh_disk_and_other_cached_fields() {
+        struct Restore {
+            app: String,
+            config: Config2,
+            directory: PathBuf,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                *APP_NAME.write().unwrap() = std::mem::take(&mut self.app);
+                *CONFIG2.write().unwrap() = std::mem::take(&mut self.config);
+                fs::remove_dir_all(&self.directory).unwrap();
+            }
+        }
+
+        let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
+        let id = crate::uuid::Uuid::new_v4().simple().to_string();
+        let app = std::mem::replace(
+            &mut *APP_NAME.write().unwrap(),
+            format!("TcDeskOptionLeafTest-{id}"),
+        );
+        let path = Config2::file();
+        let directory = path
+            .ancestors()
+            .skip(1)
+            .find(|dir| {
+                dir.file_name()
+                    .is_some_and(|name| name.to_string_lossy().contains(&id))
+            })
+            .unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let _restore = Restore {
+            app,
+            config: std::mem::take(&mut *CONFIG2.write().unwrap()),
+            directory: directory.to_owned(),
+        };
+        let key = "enable-hwcodec";
+        CONFIG2
+            .write()
+            .unwrap()
+            .options
+            .insert("unrelated".into(), "cached".into());
+        let original = r#"
+trusted_devices = "disk-grant"
+unlock_pin = "disk-pin"
+[future]
+token = "disk-token"
+[options]
+enable-hwcodec = "N"
+unrelated = "disk-sibling"
+"#;
+        fs::write(&path, original).unwrap();
+        Config::write_explicit_option_leaf(key, Some("N")).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(Config::get_explicit_option(key).as_deref(), Some("N"));
+
+        Config::write_explicit_option_leaf(key, Some("Y")).unwrap();
+        let mut expected: toml::Table = original.parse().unwrap();
+        expected
+            .get_mut("options")
+            .unwrap()
+            .as_table_mut()
+            .unwrap()
+            .insert(key.into(), toml::Value::String("Y".into()));
+        assert_eq!(try_load_path::<toml::Table>(path.clone()).unwrap(), expected);
+        assert_eq!(
+            Config::get_explicit_option("unrelated").as_deref(),
+            Some("cached")
+        );
+        Config::write_explicit_option_leaf(key, None).unwrap();
+        expected
+            .get_mut("options")
+            .unwrap()
+            .as_table_mut()
+            .unwrap()
+            .remove(key);
+        assert_eq!(try_load_path::<toml::Table>(path.clone()).unwrap(), expected);
+        assert_eq!(Config::get_explicit_option(key), None);
+
+        fs::write(&path, "options = false").unwrap();
+        assert!(Config::write_explicit_option_leaf(key, Some("Y")).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "options = false");
+        assert_eq!(Config::get_explicit_option(key), None);
     }
 
     #[test]
