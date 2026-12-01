@@ -1933,10 +1933,14 @@ pub enum PeerDisplayOption {
     ScrollStyle,
     EdgeScrollEdgeThickness,
     TrackpadSpeed,
+    CustomImageQuality,
+    CustomFps,
+    CodecPreference,
+    I444,
 }
 
 impl PeerDisplayOption {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 19] = [
         Self::ViewStyle,
         Self::ImageQuality,
         Self::ShowRemoteCursor,
@@ -1952,6 +1956,10 @@ impl PeerDisplayOption {
         Self::ScrollStyle,
         Self::EdgeScrollEdgeThickness,
         Self::TrackpadSpeed,
+        Self::CustomImageQuality,
+        Self::CustomFps,
+        Self::CodecPreference,
+        Self::I444,
     ];
 
     pub fn key(self) -> &'static str {
@@ -1973,14 +1981,32 @@ impl PeerDisplayOption {
             Self::ScrollStyle => keys::OPTION_SCROLL_STYLE,
             Self::EdgeScrollEdgeThickness => keys::OPTION_EDGE_SCROLL_EDGE_THICKNESS,
             Self::TrackpadSpeed => keys::OPTION_TRACKPAD_SPEED,
+            Self::CustomImageQuality => keys::OPTION_CUSTOM_IMAGE_QUALITY,
+            Self::CustomFps => keys::OPTION_CUSTOM_FPS,
+            Self::CodecPreference => keys::OPTION_CODEC_PREFERENCE,
+            Self::I444 => keys::OPTION_I444,
         }
     }
 
     pub fn is_nested(self) -> bool {
+        self.is_nested_toggle() || matches!(self, Self::CustomFps | Self::CodecPreference)
+    }
+
+    pub fn is_nested_toggle(self) -> bool {
         matches!(
             self,
-            Self::CollapseToolbar | Self::ZoomCursor | Self::SwapLeftRightMouse
+            Self::CollapseToolbar | Self::ZoomCursor | Self::SwapLeftRightMouse | Self::I444
         )
+    }
+
+    pub fn video_number(self, value: &str) -> Option<i32> {
+        let range = match self {
+            Self::CustomImageQuality => 10.0..=4095.0,
+            Self::CustomFps => 5.0..=120.0,
+            _ => return None,
+        };
+        let number: f64 = value.parse().ok()?;
+        (range.contains(&number) && number.fract() == 0.0).then_some(number as i32)
     }
 
     fn peer_key(self) -> &'static str {
@@ -2006,6 +2032,7 @@ impl PeerDisplayOption {
             | Self::FollowRemoteWindow
             | Self::ShowQualityMonitor => !value.is_bool(),
             Self::EdgeScrollEdgeThickness | Self::TrackpadSpeed => !value.is_integer(),
+            Self::CustomImageQuality => !value.is_array(),
             _ => !value.is_str(),
         }) {
             return Err(anyhow!("Invalid stored display option {}", self.key()));
@@ -2074,6 +2101,15 @@ impl PeerDisplayOption {
                 .ok()
                 .filter(|v| (10..=1000).contains(v))
                 .map(toml::Value::Integer),
+            Self::CustomImageQuality => self
+                .video_number(&value)
+                .map(|number| toml::Value::Array(vec![i64::from(number).into()])),
+            Self::CustomFps => self.video_number(&value).map(|number| number.to_string().into()),
+            Self::CodecPreference => matches!(
+                value.as_str(), "auto" | "vp8" | "vp9" | "av1" | "h264" | "h265"
+            )
+            .then(|| value.into()),
+            Self::I444 => matches!(value.as_str(), "Y" | "N" | "").then(|| value.into()),
             Self::ViewStyle | Self::ImageQuality | Self::ShowRemoteCursor => None,
         }
     }
@@ -2150,12 +2186,28 @@ impl PeerConfig {
         let _lock = PEER_CONFIG_WRITE_LOCK.lock().unwrap();
         let stored = try_load_path(Self::path(id))?;
         Ok(match option.peer_value(&stored)? {
-            Some(toml::Value::String(value)) if option.is_nested() => {
+            Some(toml::Value::String(value)) if option == PeerDisplayOption::I444 => {
+                match value.as_str() {
+                    "Y" => Some("Y".to_owned()),
+                    "N" | "" => Some("N".to_owned()),
+                    _ => None,
+                }
+            }
+            Some(toml::Value::String(value)) if option.is_nested_toggle() => {
                 Some(if value.is_empty() { "N" } else { "Y" }.to_owned())
             }
             Some(toml::Value::String(value)) if !value.is_empty() => Some(value.clone()),
             Some(toml::Value::Boolean(value)) => Some(if *value { "Y" } else { "N" }.to_owned()),
             Some(toml::Value::Integer(value)) => Some(value.to_string()),
+            Some(toml::Value::Array(values)) if option == PeerDisplayOption::CustomImageQuality => {
+                match values.as_slice() {
+                    [value] => value
+                        .as_integer()
+                        .filter(|value| (10..=0xFFF).contains(value))
+                        .map(|value| value.to_string()),
+                    _ => None,
+                }
+            }
             _ => None,
         })
     }
@@ -4495,7 +4547,8 @@ mod tests {
     #[test]
     fn peer_display_absence_survives_settings_and_credential_saves() {
         use PeerDisplayOption::{
-            ImageQuality, ShowQualityMonitor, ShowRemoteCursor, TrackpadSpeed, ViewStyle, ZoomCursor,
+            CodecPreference, CustomFps, CustomImageQuality, I444, ImageQuality,
+            ShowQualityMonitor, ShowRemoteCursor, TrackpadSpeed, ViewStyle, ZoomCursor,
         };
 
         struct RestoreProfile(String, (UserDefaultConfig, Instant), PathBuf, Option<String>);
@@ -4705,6 +4758,49 @@ mod tests {
             .unwrap();
         assert_eq!(PeerConfig::explicit_display_option(id, ZoomCursor).unwrap(), None);
         assert_eq!(PeerConfig::explicit_display_option(id, TrackpadSpeed).unwrap(), None);
+
+        let video = [CustomImageQuality, CustomFps, CodecPreference, I444];
+        for (quality, explicit) in [
+            ("", None),
+            ("custom_image_quality = []\n", None),
+            ("custom_image_quality = [100, 200]\n", None),
+            ("custom_image_quality = [4095]\n", Some("4095")),
+        ] {
+            let raw = format!(
+                "{quality}[options]\ncustom-fps = \"30.0\"\ncodec-preference = \"vp9\"\ni444 = \"N\"\n"
+            );
+            fs::write(&path, &raw).unwrap();
+            let verify_video = || {
+                let before: toml::Table = toml::from_str(&raw).unwrap();
+                let after: toml::Table = try_load_path(path.clone()).unwrap();
+                for option in video {
+                    assert_eq!(option.peer_value(&after).unwrap(), option.peer_value(&before).unwrap());
+                }
+                assert_eq!(PeerConfig::explicit_display_option(id, CustomImageQuality).unwrap().as_deref(), explicit);
+                assert_eq!(PeerConfig::explicit_display_option(id, I444).unwrap().as_deref(), Some("N"));
+            };
+            PeerConfig::load(id).store_preserving_display(id, &video).unwrap();
+            verify_video();
+            PeerConfig::set_trusted_device_v2(id, "test-credential".into(), PeerInfoSerde::default())
+                .unwrap();
+            verify_video();
+            let mut stored: toml::Table = try_load_path(path.clone()).unwrap();
+            stored.insert("password".into(), toml::Value::try_from(vec![1, 2, 3]).unwrap());
+            store_path(path.clone(), toml::Value::Table(stored)).unwrap();
+            assert_eq!(PeerConfig::load(id).password, vec![1, 2, 3]);
+            verify_video();
+        }
+        PeerConfig::remove(id);
+        UserDefaultConfig::set_explicit_display_option(CustomFps, "75.0".to_owned()).unwrap();
+        PeerConfig::set_trusted_device_v2_with_explicit_display_seeds(
+            id, "test-credential".into(), PeerInfoSerde::default(), &video,
+        )
+        .unwrap();
+        let stored: toml::Table = try_load_path(path).unwrap();
+        assert_eq!(stored["options"][CustomFps.key()].as_str(), Some("75"));
+        for option in [CustomImageQuality, CodecPreference, I444] {
+            assert!(option.peer_value(&stored).unwrap().is_none());
+        }
     }
 
     #[test]
