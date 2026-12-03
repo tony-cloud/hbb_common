@@ -90,7 +90,7 @@ impl ControlClient {
             .as_str()
             .into_client_request()
             .map_err(|_| ControlError::InvalidUrl)?;
-        let tls = TlsConnector::from(Arc::new(tls_config(trust)?));
+        let tls = TlsConnector::from(Arc::new(client_tls_config(trust, HTTP_1_1)?));
 
         time::timeout(timeout, async {
             let tcp = TcpStream::connect((host, port)).await?;
@@ -149,7 +149,7 @@ impl ControlClient {
     }
 }
 
-fn tls_config(trust: &Trust) -> Result<ClientConfig, ControlError> {
+pub(super) fn client_tls_config(trust: &Trust, alpn: &[u8]) -> Result<ClientConfig, ControlError> {
     let builder = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
         .with_protocol_versions(&[&TLS13])
         .map_err(ControlError::TlsConfig)?;
@@ -170,7 +170,7 @@ fn tls_config(trust: &Trust) -> Result<ClientConfig, ControlError> {
         Trust::ProvisionedPem(pem) => builder.with_root_certificates(provisioned_roots(pem)?),
     };
     let mut config = builder.with_no_client_auth();
-    config.alpn_protocols = vec![HTTP_1_1.to_vec()];
+    config.alpn_protocols = vec![alpn.to_vec()];
     config.enable_early_data = false;
     Ok(config)
 }
