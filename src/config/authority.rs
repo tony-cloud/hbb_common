@@ -40,6 +40,9 @@ const PUBLIC_OPTIONS: &[&str] = &[
     "enable-record-session",
     "enable-block-input",
     "enable-privacy-mode",
+    "allow-auto-record-incoming",
+    "allow-auto-disconnect",
+    "auto-disconnect-timeout",
 ];
 
 type Wake = Box<dyn FnOnce() + Send>;
@@ -165,8 +168,8 @@ pub struct CustomSettings {
     pub overwrites: PublicOptions,
     pub incoming_only: bool,
     pub outgoing_only: bool,
-    pub one_way_clipboard: bool,
-    pub one_way_file: bool,
+    pub one_way_clipboard: Option<bool>,
+    pub one_way_file: Option<bool>,
     app_name: Option<String>,
 }
 
@@ -190,7 +193,7 @@ impl CustomSettings {
             )
         };
         let builtins = BUILTIN_SETTINGS.read().unwrap();
-        let enabled = |key| builtins.get(key).is_some_and(|value| value == "Y");
+        let enabled = |key| builtins.get(key).map(|value| value == "Y");
         Self {
             defaults,
             overwrites,
