@@ -100,6 +100,71 @@ pub async fn dial(
     .await?
 }
 
+/// A dedicated client endpoint prepared before final route authorization.
+pub struct PreparedDial {
+    endpoint: Endpoint,
+    config: ClientConfig,
+    relay: SocketAddr,
+    tls_name: String,
+}
+
+impl PreparedDial {
+    pub fn new(
+        socket: UdpSocket,
+        relay: SocketAddr,
+        tls_name: &str,
+        trust: &Trust,
+    ) -> Result<Self, QuicError> {
+        if !matches!(ServerName::try_from(tls_name), Ok(ServerName::DnsName(_))) {
+            return Err(QuicError::InvalidTlsName);
+        }
+        let mut tls = client_tls_config(trust, ALPN).map_err(QuicError::ClientTrust)?;
+        tls.resumption = Resumption::disabled();
+        let mut config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
+        config.transport_config(transport_config(0));
+        check_address_family(&socket, relay)?;
+        Ok(Self {
+            endpoint: new_endpoint(socket, None)?,
+            config,
+            relay,
+            tls_name: tls_name.to_owned(),
+        })
+    }
+
+    /// Closing this dedicated endpoint also terminates its handshake and original leg.
+    pub fn close_handle(&self) -> impl FnOnce() + Send + 'static {
+        let endpoint = self.endpoint.clone();
+        move || endpoint.close(VarInt::from_u32(0), b"closed")
+    }
+
+    /// Submit the Initial under the caller's synchronous guard. Only completion is deferred.
+    pub fn start(
+        self,
+    ) -> Result<
+        impl std::future::Future<Output = Result<(LegControl, QuicDuplex), QuicError>>,
+        QuicError,
+    > {
+        let connecting = self
+            .endpoint
+            .connect_with(self.config, self.relay, &self.tls_name)?;
+        let endpoint = self.endpoint;
+        Ok(async move {
+            let connection = connecting.await?;
+            let established_at = time::Instant::now();
+            require_alpn(&connection)?;
+            let (send, recv) = connection.open_bi().await?;
+            Ok((
+                LegControl {
+                    connection,
+                    client_endpoint: Some(endpoint),
+                    established_at,
+                },
+                QuicDuplex::new(send, recv)?,
+            ))
+        })
+    }
+}
+
 /// A relay listener on a pre-bound UDP socket, running on the caller's Tokio runtime.
 pub struct QuicListener {
     endpoint: Endpoint,
@@ -457,6 +522,32 @@ mod tests {
             },
         );
         (client, server, address)
+    }
+
+    #[tokio::test]
+    async fn prepared_dial_submits_before_await_and_closes_during_handshake() {
+        let listener = listen();
+        let dial = PreparedDial::new(
+            socket(),
+            listener.local_addr().unwrap(),
+            "localhost",
+            &Trust::ProvisionedPem(CA_PEM.to_vec()),
+        )
+        .unwrap();
+        let close = dial.close_handle();
+        assert!(time::timeout(BLOCKED, listener.next_incoming())
+            .await
+            .is_err());
+        let handshake = dial.start().unwrap();
+        let _initial = time::timeout(TEST_TIMEOUT, listener.next_incoming())
+            .await
+            .unwrap()
+            .unwrap();
+        close();
+        assert!(time::timeout(TEST_TIMEOUT, handshake)
+            .await
+            .unwrap()
+            .is_err());
     }
 
     #[tokio::test]
