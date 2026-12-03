@@ -6,7 +6,14 @@ use protobuf::Message as _;
 use rustls::{crypto::ring, version::TLS13, ClientConfig, RootCertStore};
 use rustls_pki_types::{CertificateDer, ServerName};
 use rustls_platform_verifier::BuilderVerifierExt;
-use std::{convert::TryFrom, io, sync::Arc, time::Duration};
+use std::{
+    convert::TryFrom,
+    future::{poll_fn, Future},
+    io,
+    sync::Arc,
+    task::Poll,
+    time::Duration,
+};
 use thiserror::Error;
 use tokio::{net::TcpStream, time};
 use tokio_rustls::{client::TlsStream, TlsConnector};
@@ -73,6 +80,7 @@ pub enum ControlError {
 
 pub struct ControlClient {
     stream: WebSocketStream<TlsStream<TcpStream>>,
+    receive_idle_timeout: Option<(Duration, time::Instant)>,
 }
 
 impl ControlClient {
@@ -105,9 +113,20 @@ impl ControlClient {
                     WebSocketError::Io(error) => ControlError::Io(error),
                     error => ControlError::Upgrade(error),
                 })?;
-            Ok(Self { stream })
+            Ok(Self {
+                stream,
+                receive_idle_timeout: None,
+            })
         })
         .await?
+    }
+
+    /// Arm a receive deadline that renews on each complete binary, ping or pong message.
+    /// The deadline persists across receive calls and cancellation.
+    pub fn set_receive_idle_timeout(&mut self, timeout: Duration) {
+        self.receive_idle_timeout = time::Instant::now()
+            .checked_add(timeout)
+            .map(|deadline| (timeout, deadline));
     }
 
     pub async fn send(&mut self, message: &RendezvousMessage) -> Result<(), ControlError> {
@@ -132,12 +151,28 @@ impl ControlClient {
     /// Receive the original protobuf bytes so callers can check for ambiguous fields.
     pub async fn recv_binary(&mut self) -> Result<Option<Bytes>, ControlError> {
         loop {
-            match self.stream.next().await {
+            let message =
+                receive_before_deadline(self.receive_idle_timeout, self.stream.next()).await?;
+            if let Some((timeout, _)) = self.receive_idle_timeout {
+                if matches!(
+                    &message,
+                    Some(Ok(Message::Binary(_) | Message::Ping(_) | Message::Pong(_)))
+                ) {
+                    self.set_receive_idle_timeout(timeout);
+                }
+            }
+            match message {
                 Some(Ok(Message::Binary(bytes))) => return Ok(Some(bytes)),
-                Some(Ok(Message::Ping(_))) => self.stream.flush().await.map_err(websocket_error)?,
+                Some(Ok(Message::Ping(_))) => {
+                    receive_before_deadline(self.receive_idle_timeout, self.stream.flush())
+                        .await?
+                        .map_err(websocket_error)?;
+                }
                 Some(Ok(Message::Pong(_))) => (),
                 Some(Ok(Message::Close(_))) => {
-                    self.stream.flush().await.map_err(websocket_error)?;
+                    receive_before_deadline(self.receive_idle_timeout, self.stream.flush())
+                        .await?
+                        .map_err(websocket_error)?;
                     return Ok(None);
                 }
                 Some(Ok(_)) => return Err(ControlError::ExpectedBinary),
@@ -149,6 +184,26 @@ impl ControlClient {
 
     pub async fn close(&mut self) -> Result<(), ControlError> {
         self.stream.close(None).await.map_err(websocket_error)
+    }
+}
+
+async fn receive_before_deadline<T>(
+    idle_timeout: Option<(Duration, time::Instant)>,
+    operation: impl Future<Output = T>,
+) -> Result<T, ControlError> {
+    match idle_timeout {
+        Some((_, deadline)) => {
+            tokio::pin!(operation);
+            // Tokio polls the operation first, even if the deadline has already elapsed.
+            let operation = poll_fn(|cx| {
+                if time::Instant::now() >= deadline {
+                    return Poll::Pending;
+                }
+                operation.as_mut().poll(cx)
+            });
+            Ok(time::timeout_at(deadline, operation).await?)
+        }
+        None => Ok(operation.await),
     }
 }
 
@@ -308,6 +363,96 @@ mod tests {
         accept_async(tls_acceptor().accept(tcp).await.unwrap())
             .await
             .unwrap()
+    }
+
+    async fn connected_pair() -> (
+        ControlClient,
+        WebSocketStream<tokio_rustls::server::TlsStream<TcpStream>>,
+    ) {
+        let (listener, url) = listen().await;
+        let trust = Trust::ProvisionedPem(CA_PEM.to_vec());
+        let (client, server) = time::timeout(TEST_TIMEOUT, async {
+            tokio::join!(
+                ControlClient::connect(&url, &trust, TEST_TIMEOUT),
+                accept(&listener)
+            )
+        })
+        .await
+        .unwrap();
+        (client.unwrap(), server)
+    }
+
+    #[tokio::test]
+    async fn recv_binary_times_out_when_peer_is_silent() {
+        let (mut client, _server) = connected_pair().await;
+        client.set_receive_idle_timeout(Duration::from_millis(100));
+
+        let result = time::timeout(TEST_TIMEOUT, client.recv_binary())
+            .await
+            .unwrap();
+        assert!(matches!(result, Err(ControlError::Timeout(_))));
+    }
+
+    #[tokio::test]
+    async fn recv_binary_stays_healthy_with_periodic_pings() {
+        let (mut client, mut server) = connected_pair().await;
+        client.set_receive_idle_timeout(Duration::from_millis(600));
+        let expected = Bytes::from_static(b"control");
+
+        let peer = async {
+            for sequence in 0..3 {
+                time::sleep(Duration::from_millis(250)).await;
+                let payload = Bytes::from(vec![sequence]);
+                server.send(Message::Ping(payload.clone())).await.unwrap();
+                assert_eq!(server.next().await.unwrap().unwrap(), Message::Pong(payload));
+            }
+            server
+                .send(Message::binary(expected.clone()))
+                .await
+                .unwrap();
+        };
+        let (result, ()) = time::timeout(TEST_TIMEOUT, async {
+            tokio::join!(client.recv_binary(), peer)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap(), Some(expected));
+    }
+
+    #[tokio::test]
+    async fn cancelled_receive_preserves_the_idle_deadline() {
+        let (mut client, _server) = connected_pair().await;
+        client.set_receive_idle_timeout(Duration::from_millis(600));
+        let select_timeout = Duration::from_millis(400);
+
+        assert!(time::timeout(select_timeout, client.recv_binary())
+            .await
+            .is_err());
+        let result = time::timeout(select_timeout, client.recv_binary())
+            .await
+            .unwrap();
+        assert!(matches!(result, Err(ControlError::Timeout(_))));
+    }
+
+    #[tokio::test]
+    async fn recv_binary_times_out_with_a_queued_frame_after_the_deadline() {
+        let (mut client, mut server) = connected_pair().await;
+        let idle_timeout = Duration::from_millis(50);
+        client.set_receive_idle_timeout(idle_timeout);
+        time::sleep(idle_timeout).await;
+
+        let result = time::timeout(TEST_TIMEOUT, async {
+            server
+                .send(Message::binary(Bytes::from_static(b"late")))
+                .await
+                .unwrap();
+            let tcp = &client.stream.get_ref().get_ref().0;
+            tcp.readable().await.unwrap();
+            client.recv_binary().await
+        })
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(ControlError::Timeout(_))));
     }
 
     #[tokio::test]
