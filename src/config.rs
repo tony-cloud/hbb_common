@@ -19,6 +19,8 @@ use sodiumoxide::base64;
 use sodiumoxide::crypto::sign;
 
 mod permanent_password;
+#[cfg(feature = "transport-v1")]
+pub mod authority;
 
 pub use permanent_password::{
     compute_permanent_password_h1, decode_permanent_password_h1_from_storage,
@@ -646,23 +648,39 @@ impl Config2 {
     }
 
     pub fn set(cfg: Config2) -> bool {
+        #[cfg(feature = "transport-v1")]
+        let _authority_wake;
         let mut lock = CONFIG2.write().unwrap();
         if *lock == cfg {
             return false;
         }
+        #[cfg(feature = "transport-v1")]
+        let authority = authority::Mutation::stored(&lock, None);
         *lock = cfg;
+        #[cfg(feature = "transport-v1")]
+        {
+            _authority_wake = authority.finish_stored(&lock);
+        }
         lock.store();
         true
     }
 
     /// Replaces the configuration while keeping each preserved key's stored value or absence.
     pub fn set_preserving_keys(mut incoming: Self, preserved_keys: &[&str]) -> bool {
+        #[cfg(feature = "transport-v1")]
+        let _authority_wake;
         let mut current = CONFIG2.write().unwrap();
         current.preserve_keys(&mut incoming.options, preserved_keys);
         if *current == incoming {
             return false;
         }
+        #[cfg(feature = "transport-v1")]
+        let authority = authority::Mutation::stored(&current, None);
         *current = incoming;
+        #[cfg(feature = "transport-v1")]
+        {
+            _authority_wake = authority.finish_stored(&current);
+        }
         current.store();
         true
     }
@@ -683,6 +701,8 @@ impl Config2 {
         keys: &[&str],
         update: impl FnOnce(&Self) -> Self,
     ) -> crate::ResultType<bool> {
+        #[cfg(feature = "transport-v1")]
+        let _authority_wake;
         let mut current = CONFIG2.write().unwrap();
         let path = Self::file();
         // Another process may have saved a preference since this process loaded Config2.
@@ -704,7 +724,13 @@ impl Config2 {
         if changed {
             updated.store_with_existing(path, stored)?;
         }
+        #[cfg(feature = "transport-v1")]
+        let authority = authority::Mutation::stored(&current, None);
         *current = updated;
+        #[cfg(feature = "transport-v1")]
+        {
+            _authority_wake = authority.finish_stored(&current);
+        }
         Ok(changed)
     }
 
@@ -1225,11 +1251,19 @@ impl Config {
     }
 
     pub fn set_id(id: &str) {
+        #[cfg(feature = "transport-v1")]
+        let _authority_wake;
         let mut config = CONFIG.write().unwrap();
         if id == config.id {
             return;
         }
+        #[cfg(feature = "transport-v1")]
+        let authority = authority::Mutation::host(&config);
         config.id = id.into();
+        #[cfg(feature = "transport-v1")]
+        {
+            _authority_wake = authority.finish_host(&config);
+        }
         config.store();
     }
 
@@ -1358,6 +1392,8 @@ impl Config {
     pub fn get_key_pair() -> KeyPair {
         // lock here to make sure no gen_keypair more than once
         // no use of CONFIG directly here to ensure no recursive calling in Config::load because of password dec which calling this function
+        #[cfg(feature = "transport-v1")]
+        let _authority_wake;
         let mut lock = KEY_PAIR.lock().unwrap();
         if let Some(p) = lock.as_ref() {
             return p.clone();
@@ -1369,12 +1405,26 @@ impl Config {
             let key_pair = (sk.0.to_vec(), pk.0.into());
             config.key_pair = key_pair.clone();
             std::thread::spawn(|| {
+                #[cfg(feature = "transport-v1")]
+                let _authority_wake;
                 let mut config = CONFIG.write().unwrap();
+                #[cfg(feature = "transport-v1")]
+                let authority = authority::Mutation::host(&config);
                 config.key_pair = key_pair;
+                #[cfg(feature = "transport-v1")]
+                {
+                    _authority_wake = authority.finish_host(&config);
+                }
                 config.store();
             });
         }
+        #[cfg(feature = "transport-v1")]
+        let authority = authority::Mutation::cached(lock.as_ref());
         *lock = Some(config.key_pair.clone());
+        #[cfg(feature = "transport-v1")]
+        {
+            _authority_wake = authority.finish_cached(lock.as_ref());
+        }
         config.key_pair
     }
 
@@ -1385,6 +1435,8 @@ impl Config {
     /// Get existing key pair without generating a new one.
     /// Returns None if no key pair exists in cache or config file.
     pub fn get_existing_key_pair() -> Option<KeyPair> {
+        #[cfg(feature = "transport-v1")]
+        let _authority_wake;
         let mut lock = KEY_PAIR.lock().unwrap();
         if let Some(p) = lock.as_ref() {
             return Some(p.clone());
@@ -1396,7 +1448,13 @@ impl Config {
         // can re-enter key loading and deadlock.
         let config = Config::load_::<Config>("");
         if !config.key_pair.0.is_empty() {
+            #[cfg(feature = "transport-v1")]
+            let authority = authority::Mutation::cached(lock.as_ref());
             *lock = Some(config.key_pair.clone());
+            #[cfg(feature = "transport-v1")]
+            {
+                _authority_wake = authority.finish_cached(lock.as_ref());
+            }
             Some(config.key_pair)
         } else {
             None
@@ -1528,11 +1586,19 @@ impl Config {
 
     pub fn set_options(mut v: HashMap<String, String>) {
         Self::purify_options(&mut v);
+        #[cfg(feature = "transport-v1")]
+        let _authority_wake;
         let mut config = CONFIG2.write().unwrap();
         if config.options == v {
             return;
         }
+        #[cfg(feature = "transport-v1")]
+        let authority = authority::Mutation::stored(&config, None);
         config.options = v;
+        #[cfg(feature = "transport-v1")]
+        {
+            _authority_wake = authority.finish_stored(&config);
+        }
         config.store();
     }
 
@@ -1542,10 +1608,18 @@ impl Config {
         preserved_keys: &[&str],
     ) {
         Self::purify_options(&mut options);
+        #[cfg(feature = "transport-v1")]
+        let _authority_wake;
         let mut current = CONFIG2.write().unwrap();
         current.preserve_keys(&mut options, preserved_keys);
         if current.options != options {
+            #[cfg(feature = "transport-v1")]
+            let authority = authority::Mutation::stored(&current, None);
             current.options = options;
+            #[cfg(feature = "transport-v1")]
+            {
+                _authority_wake = authority.finish_stored(&current);
+            }
             current.store();
         }
     }
@@ -1580,6 +1654,8 @@ impl Config {
 
     /// Refresh a cached option or its absence from disk using the usual Config2 initialization.
     pub fn reload_explicit_option(key: &str) -> crate::ResultType<()> {
+        #[cfg(feature = "transport-v1")]
+        let _authority_wake;
         let mut current = CONFIG2.write().unwrap();
         let mut raw: toml::Table = try_load_path(Config2::file())?;
         let value = match raw.remove("options") {
@@ -1587,6 +1663,8 @@ impl Config {
             Some(_) => return Err(anyhow!("Invalid Config2 options")),
             None => None,
         };
+        #[cfg(feature = "transport-v1")]
+        let authority = authority::Mutation::stored(&current, Some(key));
         match value {
             Some(toml::Value::String(value)) => {
                 current.options.insert(key.to_owned(), value);
@@ -1595,6 +1673,10 @@ impl Config {
             None => {
                 current.options.remove(key);
             }
+        }
+        #[cfg(feature = "transport-v1")]
+        {
+            _authority_wake = authority.finish_stored(&current);
         }
         Ok(())
     }
@@ -1625,6 +1707,8 @@ impl Config {
         if OVERWRITE_SETTINGS.read().unwrap().contains_key(key) {
             return Err(anyhow!("Configuration option is fixed"));
         }
+        #[cfg(feature = "transport-v1")]
+        let _authority_wake;
         let mut current = CONFIG2.write().unwrap();
         let path = Config2::file();
         let mut saved: toml::Table = try_load_path(path.clone())?;
@@ -1656,10 +1740,16 @@ impl Config {
         if changed {
             store_config2_table(&path, &saved)?;
         }
+        #[cfg(feature = "transport-v1")]
+        let authority = authority::Mutation::stored(&current, Some(key));
         if let Some(value) = value {
             current.options.insert(key.to_owned(), value.to_owned());
         } else {
             current.options.remove(key);
+        }
+        #[cfg(feature = "transport-v1")]
+        {
+            _authority_wake = authority.finish_stored(&current);
         }
         Ok(())
     }
@@ -1670,19 +1760,35 @@ impl Config {
 
     pub fn set_option(k: String, v: String) {
         if !is_option_can_save(&OVERWRITE_SETTINGS, &k, &DEFAULT_SETTINGS, &v) {
+            #[cfg(feature = "transport-v1")]
+            let _authority_wake;
             let mut config = CONFIG2.write().unwrap();
+            #[cfg(feature = "transport-v1")]
+            let authority = authority::Mutation::stored(&config, Some(&k));
             if config.options.remove(&k).is_some() {
+                #[cfg(feature = "transport-v1")]
+                {
+                    _authority_wake = authority.finish_stored(&config);
+                }
                 config.store();
             }
             return;
         }
+        #[cfg(feature = "transport-v1")]
+        let _authority_wake;
         let mut config = CONFIG2.write().unwrap();
         let v2 = if v.is_empty() { None } else { Some(&v) };
         if v2 != config.options.get(&k) {
+            #[cfg(feature = "transport-v1")]
+            let authority = authority::Mutation::stored(&config, Some(&k));
             if v2.is_none() {
                 config.options.remove(&k);
             } else {
                 config.options.insert(k, v);
+            }
+            #[cfg(feature = "transport-v1")]
+            {
+                _authority_wake = authority.finish_stored(&config);
             }
             config.store();
         }
@@ -1892,6 +1998,8 @@ impl Config {
             return;
         }
 
+        #[cfg(feature = "transport-v1")]
+        let _authority_wake;
         let mut config = CONFIG2.write().unwrap();
         if config.socks == socks {
             return;
@@ -1925,7 +2033,13 @@ impl Config {
                 return;
             }
         }
+        #[cfg(feature = "transport-v1")]
+        let authority = authority::Mutation::stored(&config, None);
         config.socks = socks;
+        #[cfg(feature = "transport-v1")]
+        {
+            _authority_wake = authority.finish_stored(&config);
+        }
         config.store();
     }
 
@@ -2007,11 +2121,19 @@ impl Config {
     }
 
     pub fn set(cfg: Config) -> bool {
+        #[cfg(feature = "transport-v1")]
+        let _authority_wake;
         let mut lock = CONFIG.write().unwrap();
         if *lock == cfg {
             return false;
         }
+        #[cfg(feature = "transport-v1")]
+        let authority = authority::Mutation::host(&lock);
         *lock = cfg;
+        #[cfg(feature = "transport-v1")]
+        {
+            _authority_wake = authority.finish_host(&lock);
+        }
         lock.store();
         // Drop CONFIG lock before acquiring KEY_PAIR lock to avoid potential deadlock.
         #[cfg(target_os = "macos")]
@@ -2029,10 +2151,18 @@ impl Config {
     /// By clearing the cache, get_key_pair() will reload and regenerate if needed.
     #[cfg(target_os = "macos")]
     fn invalidate_key_pair_cache_if_changed(new_key_pair: &KeyPair) {
+        #[cfg(feature = "transport-v1")]
+        let _authority_wake;
         let mut key_pair_cache = KEY_PAIR.lock().unwrap();
         if let Some(cached) = key_pair_cache.as_ref() {
             if cached != new_key_pair {
+                #[cfg(feature = "transport-v1")]
+                let authority = authority::Mutation::cached(key_pair_cache.as_ref());
                 *key_pair_cache = None;
+                #[cfg(feature = "transport-v1")]
+                {
+                    _authority_wake = authority.finish_cached(key_pair_cache.as_ref());
+                }
                 log::info!("key pair cache invalidated");
             }
         }
@@ -3860,7 +3990,7 @@ impl Status {
 mod tests {
     use super::{permanent_password::PERMANENT_PASSWORD_ENC_VERSION, *};
 
-    static CONFIG_STATE_TEST_LOCK: Mutex<()> = Mutex::new(());
+    pub(super) static CONFIG_STATE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     struct ConfigStateTestGuard {
         original_config: Config,
