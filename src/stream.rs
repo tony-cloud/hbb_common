@@ -6,6 +6,17 @@ use crate::{bail, tcp, websocket, ResultType};
 use sodiumoxide::crypto::secretbox::Key;
 use std::net::SocketAddr;
 use tokio::net::TcpStream;
+#[cfg(feature = "transport-v1")]
+use {
+    crate::bytes_codec::BytesCodec,
+    bytes::{Bytes, BytesMut},
+    futures::{
+        stream::{SplitSink, SplitStream},
+        SinkExt, StreamExt,
+    },
+    std::io,
+    tokio_util::codec::Framed,
+};
 
 pub enum Stream {
     #[cfg(feature = "webrtc")]
@@ -18,8 +29,64 @@ pub enum Stream {
 
 #[cfg(feature = "transport-v1")]
 pub struct QuicFramed {
-    framed: tcp::FramedStream,
+    login: Option<tcp::FramedStream>,
+    session: Option<QuicRecordReader>,
+    local_addr: SocketAddr,
     control: LegControl,
+}
+
+#[cfg(feature = "transport-v1")]
+type QuicFraming = Framed<tcp::DynTcpStream, BytesCodec>;
+
+#[cfg(feature = "transport-v1")]
+struct QuicRecordReader {
+    frames: SplitStream<QuicFraming>,
+    cipher: tcp::Encrypt,
+}
+
+#[cfg(feature = "transport-v1")]
+pub struct QuicRecordSink(SplitSink<QuicFraming, Bytes>);
+
+#[cfg(feature = "transport-v1")]
+impl QuicRecordSink {
+    /// Drive one already encrypted record to completion. If this future is abandoned,
+    /// close the leg before using the sink again.
+    pub async fn send_record(&mut self, ciphertext: Bytes) -> io::Result<()> {
+        self.0.send(ciphertext).await
+    }
+}
+
+#[cfg(feature = "transport-v1")]
+impl QuicFramed {
+    fn login_mut(&mut self) -> ResultType<&mut tcp::FramedStream> {
+        self.login
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("QUIC record writer already active"))
+    }
+
+    fn promote(&mut self) -> ResultType<QuicRecordSink> {
+        if !self.login_mut()?.is_secured() {
+            bail!("QUIC record writer needs an established peer cipher");
+        }
+        let Some(tcp::FramedStream(framed, _, Some(cipher), _)) = self.login.take() else {
+            bail!("QUIC record writer needs an established peer cipher");
+        };
+        let (sink, frames) = framed.split();
+        self.session = Some(QuicRecordReader { frames, cipher });
+        Ok(QuicRecordSink(sink))
+    }
+
+    async fn next(&mut self) -> Option<io::Result<BytesMut>> {
+        if let Some(login) = self.login.as_mut() {
+            return login.next().await;
+        }
+        let session = self.session.as_mut()?;
+        let mut record = match session.frames.next().await? {
+            Ok(record) => record,
+            Err(err) => return Some(Err(err)),
+        };
+        Some(session.cipher.dec(&mut record).map(|()| record))
+    }
 }
 
 #[cfg(feature = "transport-v1")]
@@ -38,7 +105,11 @@ impl Stream {
             Stream::WebSocket(s) => s.set_send_timeout(ms),
             Stream::Tcp(s) => s.set_send_timeout(ms),
             #[cfg(feature = "transport-v1")]
-            Stream::Quic(s) => s.framed.set_send_timeout(ms),
+            Stream::Quic(s) => {
+                if let Some(login) = s.login.as_mut() {
+                    login.set_send_timeout(ms);
+                }
+            }
         }
     }
 
@@ -50,7 +121,11 @@ impl Stream {
             Stream::WebSocket(s) => s.set_raw(),
             Stream::Tcp(s) => s.set_raw(),
             #[cfg(feature = "transport-v1")]
-            Stream::Quic(s) => s.framed.set_raw(),
+            Stream::Quic(s) => {
+                if let Some(login) = s.login.as_mut() {
+                    login.set_raw();
+                }
+            }
         }
     }
 
@@ -68,7 +143,11 @@ impl Stream {
             Stream::WebSocket(s) => s.set_max_packet_length(n),
             Stream::Tcp(s) => s.codec_mut().set_max_packet_length(n),
             #[cfg(feature = "transport-v1")]
-            Stream::Quic(s) => s.framed.codec_mut().set_max_packet_length(n),
+            Stream::Quic(s) => {
+                if let Some(login) = s.login.as_mut() {
+                    login.codec_mut().set_max_packet_length(n);
+                }
+            }
         }
     }
 
@@ -80,7 +159,7 @@ impl Stream {
             Stream::WebSocket(s) => s.send_bytes(bytes).await,
             Stream::Tcp(s) => s.send_bytes(bytes).await,
             #[cfg(feature = "transport-v1")]
-            Stream::Quic(s) => s.framed.send_bytes(bytes).await,
+            Stream::Quic(s) => s.login_mut()?.send_bytes(bytes).await,
         }
     }
 
@@ -92,7 +171,7 @@ impl Stream {
             Stream::WebSocket(s) => s.send_raw(bytes).await,
             Stream::Tcp(s) => s.send_raw(bytes).await,
             #[cfg(feature = "transport-v1")]
-            Stream::Quic(s) => s.framed.send_raw(bytes).await,
+            Stream::Quic(s) => s.login_mut()?.send_raw(bytes).await,
         }
     }
 
@@ -104,7 +183,11 @@ impl Stream {
             Stream::WebSocket(s) => s.set_key(key),
             Stream::Tcp(s) => s.set_key(key),
             #[cfg(feature = "transport-v1")]
-            Stream::Quic(s) => s.framed.set_key(key),
+            Stream::Quic(s) => {
+                if let Some(login) = s.login.as_mut() {
+                    login.set_key(key);
+                }
+            }
         }
     }
 
@@ -120,6 +203,11 @@ impl Stream {
     ) -> ResultType<()> {
         match t.picked {
             0 => {
+                #[cfg(feature = "transport-v1")]
+                if let Self::Quic(s) = self {
+                    s.login_mut()?.set_key(key);
+                    return Ok(());
+                }
                 self.set_key(key);
                 Ok(())
             }
@@ -129,7 +217,7 @@ impl Stream {
                 Stream::WebSocket(s) => s.set_key_split(key, is_initiator, t),
                 Stream::Tcp(s) => s.set_key_split(key, is_initiator, t),
                 #[cfg(feature = "transport-v1")]
-                Stream::Quic(s) => s.framed.set_key_split(key, is_initiator, t),
+                Stream::Quic(s) => s.login_mut()?.set_key_split(key, is_initiator, t),
             },
             v => bail!("unsupported key exchange version {}", v),
         }
@@ -179,7 +267,9 @@ impl Stream {
             Stream::WebSocket(s) => s.is_secured(),
             Stream::Tcp(s) => s.is_secured(),
             #[cfg(feature = "transport-v1")]
-            Stream::Quic(s) => s.framed.is_secured(),
+            Stream::Quic(s) => {
+                s.session.is_some() || s.login.as_ref().is_some_and(tcp::FramedStream::is_secured)
+            }
         }
     }
 
@@ -275,7 +365,7 @@ impl Stream {
             Stream::WebSocket(s) => s.next_timeout(timeout).await,
             Stream::Tcp(s) => s.next_timeout(timeout).await,
             #[cfg(feature = "transport-v1")]
-            Stream::Quic(s) => s.framed.next_timeout(timeout).await,
+            Stream::Quic(s) => crate::timeout(timeout, s.next()).await.ok().flatten(),
         }
     }
 
@@ -288,7 +378,7 @@ impl Stream {
             Self::WebSocket(ws) => ws.send(msg).await,
             Self::Tcp(tcp) => tcp.send(msg).await,
             #[cfg(feature = "transport-v1")]
-            Self::Quic(s) => s.framed.send(msg).await,
+            Self::Quic(s) => s.login_mut()?.send(msg).await,
         }
     }
 
@@ -301,7 +391,7 @@ impl Stream {
             Self::WebSocket(ws) => ws.next().await,
             Self::Tcp(tcp) => tcp.next().await,
             #[cfg(feature = "transport-v1")]
-            Self::Quic(s) => s.framed.next().await,
+            Self::Quic(s) => s.next().await,
         }
     }
 
@@ -313,7 +403,7 @@ impl Stream {
             Self::WebSocket(ws) => ws.local_addr(),
             Self::Tcp(tcp) => tcp.local_addr(),
             #[cfg(feature = "transport-v1")]
-            Self::Quic(s) => s.framed.local_addr(),
+            Self::Quic(s) => s.local_addr,
         }
     }
 
@@ -325,7 +415,9 @@ impl Stream {
     #[cfg(feature = "transport-v1")]
     pub fn from_quic(duplex: QuicDuplex, local_addr: SocketAddr, control: LegControl) -> Self {
         Self::Quic(QuicFramed {
-            framed: tcp::FramedStream::from(duplex, local_addr),
+            login: Some(tcp::FramedStream::from(duplex, local_addr)),
+            session: None,
+            local_addr,
             control,
         })
     }
@@ -336,6 +428,26 @@ impl Stream {
             Self::Quic(s) => Some(&s.control),
             _ => None,
         }
+    }
+
+    /// Give the writer the original QUIC framing sink after peer login. The stream
+    /// keeps its reader, peer cipher, and leg ownership.
+    #[cfg(feature = "transport-v1")]
+    pub fn begin_quic_session_writer(&mut self) -> ResultType<QuicRecordSink> {
+        match self {
+            Self::Quic(s) => s.promote(),
+            _ => bail!("QUIC record writer requires a QUIC stream"),
+        }
+    }
+
+    #[cfg(feature = "transport-v1")]
+    pub fn encrypt_quic_record(&mut self, plaintext: &[u8]) -> ResultType<Vec<u8>> {
+        if let Self::Quic(s) = self {
+            if let Some(session) = s.session.as_mut() {
+                return Ok(session.cipher.enc(plaintext));
+            }
+        }
+        bail!("QUIC record writer is not active")
     }
 }
 
