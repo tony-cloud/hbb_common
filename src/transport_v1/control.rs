@@ -1,5 +1,6 @@
 use crate::rendezvous_proto::RendezvousMessage;
 use base64::{engine::general_purpose::STANDARD, Engine};
+use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use protobuf::Message as _;
 use rustls::{crypto::ring, version::TLS13, ClientConfig, RootCertStore};
@@ -13,6 +14,7 @@ use tokio_tungstenite::{client_async_with_config, WebSocketStream};
 use tungstenite::{
     client::IntoClientRequest,
     error::CapacityError,
+    handshake::client::Request,
     protocol::{Message, WebSocketConfig},
     Error as WebSocketError,
 };
@@ -25,6 +27,16 @@ const MESSAGE_LIMIT: usize = 16 * 1024;
 pub enum Trust {
     Platform,
     ProvisionedPem(Vec<u8>),
+}
+
+impl Trust {
+    /// Validate a provisioned CA bundle. Platform trust is checked when connecting.
+    pub fn validate(&self) -> Result<(), ControlError> {
+        match self {
+            Self::Platform => Ok(()),
+            Self::ProvisionedPem(pem) => provisioned_roots(pem).map(|_| ()),
+        }
+    }
 }
 
 #[derive(Debug, Error)]
@@ -64,32 +76,18 @@ pub struct ControlClient {
 }
 
 impl ControlClient {
+    /// Validate the canonical WSS endpoint without opening a connection.
+    pub fn validate_url(url: &Url) -> Result<(), ControlError> {
+        control_endpoint(url).map(|_| ())
+    }
+
     /// Connect to the canonical WSS endpoint represented by `url`.
     pub async fn connect(
         url: &Url,
         trust: &Trust,
         timeout: Duration,
     ) -> Result<Self, ControlError> {
-        if url.scheme() != "wss"
-            || url.path() != CONTROL_PATH
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.query().is_some()
-            || url.fragment().is_some()
-        {
-            return Err(ControlError::InvalidUrl);
-        }
-        let host = url.host_str().ok_or(ControlError::InvalidUrl)?;
-        let host = host.trim_matches(&['[', ']'][..]);
-        let port = url.port_or_known_default().filter(|port| *port != 0);
-        let port = port.ok_or(ControlError::InvalidUrl)?;
-        let name = ServerName::try_from(host)
-            .map_err(|_| ControlError::InvalidUrl)?
-            .to_owned();
-        let request = url
-            .as_str()
-            .into_client_request()
-            .map_err(|_| ControlError::InvalidUrl)?;
+        let (host, port, name, request) = control_endpoint(url)?;
         let tls = TlsConnector::from(Arc::new(client_tls_config(trust, HTTP_1_1)?));
 
         time::timeout(timeout, async {
@@ -124,13 +122,18 @@ impl ControlClient {
     }
 
     pub async fn recv(&mut self) -> Result<Option<RendezvousMessage>, ControlError> {
+        self.recv_binary()
+            .await?
+            .map(|bytes| RendezvousMessage::parse_from_bytes(&bytes))
+            .transpose()
+            .map_err(ControlError::Decode)
+    }
+
+    /// Receive the original protobuf bytes so callers can check for ambiguous fields.
+    pub async fn recv_binary(&mut self) -> Result<Option<Bytes>, ControlError> {
         loop {
             match self.stream.next().await {
-                Some(Ok(Message::Binary(bytes))) => {
-                    return RendezvousMessage::parse_from_bytes(&bytes)
-                        .map(Some)
-                        .map_err(ControlError::Decode);
-                }
+                Some(Ok(Message::Binary(bytes))) => return Ok(Some(bytes)),
                 Some(Ok(Message::Ping(_))) => self.stream.flush().await.map_err(websocket_error)?,
                 Some(Ok(Message::Pong(_))) => (),
                 Some(Ok(Message::Close(_))) => {
@@ -147,6 +150,30 @@ impl ControlClient {
     pub async fn close(&mut self) -> Result<(), ControlError> {
         self.stream.close(None).await.map_err(websocket_error)
     }
+}
+
+fn control_endpoint(url: &Url) -> Result<(&str, u16, ServerName<'static>, Request), ControlError> {
+    if url.scheme() != "wss"
+        || url.path() != CONTROL_PATH
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(ControlError::InvalidUrl);
+    }
+    let host = url.host_str().ok_or(ControlError::InvalidUrl)?;
+    let host = host.trim_matches(&['[', ']'][..]);
+    let port = url.port_or_known_default().filter(|port| *port != 0);
+    let port = port.ok_or(ControlError::InvalidUrl)?;
+    let name = ServerName::try_from(host)
+        .map_err(|_| ControlError::InvalidUrl)?
+        .to_owned();
+    let request = url
+        .as_str()
+        .into_client_request()
+        .map_err(|_| ControlError::InvalidUrl)?;
+    Ok((host, port, name, request))
 }
 
 pub(super) fn client_tls_config(trust: &Trust, alpn: &[u8]) -> Result<ClientConfig, ControlError> {
@@ -233,7 +260,10 @@ mod tests {
     use super::*;
     use crate::{
         config::{keys::OPTION_ALLOW_INSECURE_TLS_FALLBACK, OVERWRITE_SETTINGS},
-        rendezvous_proto::{RegisterPk, TransportDiscover, TransportNegotiation, TransportOffer},
+        rendezvous_proto::{
+            RegisterPk, TransportDiscover, TransportNegotiation, TransportOffer, TransportResult,
+            TransportStatus,
+        },
         tls::{upsert_tls_cache, TlsType},
     };
     use rustls::ServerConfig;
@@ -335,8 +365,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recv_binary_preserves_conflicting_control_results() {
+        let (listener, url) = listen().await;
+        let result = |status: TransportStatus| {
+            let mut message = RendezvousMessage::new();
+            let mut negotiation = TransportNegotiation {
+                version: 1,
+                attempt_id: vec![1; 16].into(),
+                ..Default::default()
+            };
+            negotiation.set_result(TransportResult {
+                status: status.into(),
+                ..Default::default()
+            });
+            message.set_transport_negotiation(negotiation);
+            message.write_to_bytes().unwrap()
+        };
+        let mut conflicting = result(TransportStatus::TRANSPORT_STATUS_REFUSED);
+        conflicting.extend(result(TransportStatus::TRANSPORT_STATUS_UNSUPPORTED));
+        let conflicting = Bytes::from(conflicting);
+
+        let client = async {
+            let trust = Trust::ProvisionedPem(CA_PEM.to_vec());
+            let mut client = ControlClient::connect(&url, &trust, TEST_TIMEOUT)
+                .await
+                .unwrap();
+            let received = client.recv_binary().await.unwrap().unwrap();
+            assert_eq!(received, conflicting);
+        };
+        let server = async {
+            let mut ws = accept(&listener).await;
+            ws.send(Message::binary(conflicting.clone())).await.unwrap();
+        };
+        time::timeout(TEST_TIMEOUT, async { tokio::join!(client, server) })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn strict_trust_rejects_wrong_ca_and_name_with_legacy_fallback_enabled() {
         let (listener, url) = listen().await;
+        assert!(ControlClient::validate_url(&url).is_ok());
+        assert!(Trust::Platform.validate().is_ok());
+        assert!(Trust::ProvisionedPem(CA_PEM.to_vec()).validate().is_ok());
         let mut wrong_name = url.clone();
         wrong_name.set_host(Some("localhost")).unwrap();
         let mut credentials = url.clone();
@@ -347,6 +418,10 @@ mod tests {
             url.join("?").unwrap(),
             url.join("#").unwrap(),
         ] {
+            assert!(matches!(
+                ControlClient::validate_url(&invalid),
+                Err(ControlError::InvalidUrl)
+            ));
             assert!(matches!(
                 ControlClient::connect(&invalid, &Trust::Platform, TEST_TIMEOUT).await,
                 Err(ControlError::InvalidUrl)
@@ -359,6 +434,10 @@ mod tests {
             Trust::ProvisionedPem(Vec::new()),
             Trust::ProvisionedPem(partial_bundle),
         ] {
+            assert!(matches!(
+                trust.validate(),
+                Err(ControlError::InvalidTrustBundle)
+            ));
             assert!(matches!(
                 ControlClient::connect(&url, &trust, TEST_TIMEOUT).await,
                 Err(ControlError::InvalidTrustBundle)

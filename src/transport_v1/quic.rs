@@ -365,13 +365,23 @@ fn transport_config(incoming_bidi_streams: u32) -> Arc<TransportConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        bytes_codec::BytesCodec,
+        rendezvous_proto::{RelayAttachment, RelayReady, RendezvousMessage, TransportLegKind},
+        tcp::{FramedStream, KxTranscript},
+        Stream,
+    };
+    use bytes::{Bytes, BytesMut};
+    use protobuf::Message;
     use rustls::AlertDescription;
     use rustls_pki_types::pem::PemObject;
+    use sodiumoxide::crypto::secretbox::Key;
     use std::future::{poll_fn, Future};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         sync::oneshot,
     };
+    use tokio_util::codec::Encoder;
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(5);
     const BLOCKED: Duration = Duration::from_millis(100);
@@ -437,6 +447,95 @@ mod tests {
             },
         );
         (client, server, address)
+    }
+
+    #[tokio::test]
+    async fn quic_stream_keeps_coalesced_record_when_admission_cap_changes() {
+        // Keep the two records in one QUIC packet while exercising a cap change.
+        const ADMISSION_CAP: usize = 64;
+        time::timeout(TEST_TIMEOUT, async {
+            let listener = listen();
+            let ((control, outgoing), (_, mut incoming), addr) = connect(&listener).await;
+            let mut ready = RelayAttachment {
+                version: 1,
+                attempt_id: vec![1; 16].into(),
+                ..Default::default()
+            };
+            ready.set_ready(RelayReady {
+                pairing_id: vec![2; 16].into(),
+                local_leg: TransportLegKind::TRANSPORT_LEG_KIND_QUIC.into(),
+                ..Default::default()
+            });
+            let mut reply = RendezvousMessage::new();
+            reply.set_relay_attachment(ready);
+            let peer_record = Bytes::from_static(&[3; 128]);
+
+            let mut codec = BytesCodec::new();
+            let mut coalesced = BytesMut::new();
+            codec
+                .encode(reply.write_to_bytes().unwrap().into(), &mut coalesced)
+                .unwrap();
+            let peer_offset = coalesced.len();
+            codec.encode(peer_record.clone(), &mut coalesced).unwrap();
+            incoming.write_all(&coalesced).await.unwrap();
+
+            let mut stream = Stream::from_quic(outgoing, addr, control);
+            stream.set_max_packet_length(ADMISSION_CAP);
+            let received = stream.next().await.unwrap().unwrap();
+            assert_eq!(
+                RendezvousMessage::parse_from_bytes(&received).unwrap(),
+                reply
+            );
+            stream.set_max_packet_length(peer_record.len());
+            assert_eq!(stream.next().await.unwrap().unwrap().freeze(), peer_record);
+
+            stream.set_max_packet_length(ADMISSION_CAP);
+            incoming.write_all(&coalesced[peer_offset..]).await.unwrap();
+            let error = stream.next().await.unwrap().unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn quic_stream_uses_peer_keys_and_owns_leg_close() {
+        time::timeout(TEST_TIMEOUT, async {
+            let listener = listen();
+            let ((control, outgoing), (server, mut incoming), addr) = connect(&listener).await;
+            incoming.read_exact(&mut [0; OPEN.len()]).await.unwrap();
+            let mut peer = FramedStream::from(incoming, listener.local_addr().unwrap());
+            let mut stream = Stream::from_quic(outgoing, addr, control);
+            let observer = stream.quic_control().unwrap().clone();
+            assert_eq!(stream.local_addr(), addr);
+            assert!(!stream.is_secured());
+
+            let transcript = KxTranscript {
+                initiator_pk: &[1; 32],
+                responder_pk: &[2; 32],
+                advertised: 1,
+                picked: 1,
+            };
+            stream
+                .set_negotiated_key(Key([3; 32]), true, &transcript)
+                .unwrap();
+            peer.set_key_split(Key([3; 32]), false, &transcript)
+                .unwrap();
+            assert!(stream.is_secured());
+            stream.send_raw(b"viewer".to_vec()).await.unwrap();
+            assert_eq!(&peer.next().await.unwrap().unwrap()[..], b"viewer");
+            peer.send_raw(b"host".to_vec()).await.unwrap();
+            assert_eq!(&stream.next().await.unwrap().unwrap()[..], b"host");
+
+            drop(stream);
+            assert!(observer.is_closed());
+            assert!(matches!(
+                server.closed().await,
+                ConnectionError::ApplicationClosed(_)
+            ));
+        })
+        .await
+        .unwrap();
     }
 
     async fn fill_window(stream: &mut QuicDuplex, bytes: &[u8]) -> usize {

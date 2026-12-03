@@ -1,16 +1,32 @@
-use crate::{bail, tcp, websocket, ResultType};
+#[cfg(feature = "transport-v1")]
+use crate::transport_v1::quic::{LegControl, QuicDuplex};
 #[cfg(feature = "webrtc")]
 use crate::webrtc;
+use crate::{bail, tcp, websocket, ResultType};
 use sodiumoxide::crypto::secretbox::Key;
 use std::net::SocketAddr;
 use tokio::net::TcpStream;
 
-// support Websocket and tcp.
 pub enum Stream {
     #[cfg(feature = "webrtc")]
     WebRTC(webrtc::WebRTCStream),
     WebSocket(websocket::WsFramedStream),
     Tcp(tcp::FramedStream),
+    #[cfg(feature = "transport-v1")]
+    Quic(QuicFramed),
+}
+
+#[cfg(feature = "transport-v1")]
+pub struct QuicFramed {
+    framed: tcp::FramedStream,
+    control: LegControl,
+}
+
+#[cfg(feature = "transport-v1")]
+impl Drop for QuicFramed {
+    fn drop(&mut self) {
+        self.control.close();
+    }
 }
 
 impl Stream {
@@ -21,6 +37,8 @@ impl Stream {
             Stream::WebRTC(s) => s.set_send_timeout(ms),
             Stream::WebSocket(s) => s.set_send_timeout(ms),
             Stream::Tcp(s) => s.set_send_timeout(ms),
+            #[cfg(feature = "transport-v1")]
+            Stream::Quic(s) => s.framed.set_send_timeout(ms),
         }
     }
 
@@ -31,6 +49,8 @@ impl Stream {
             Stream::WebRTC(s) => s.set_raw(),
             Stream::WebSocket(s) => s.set_raw(),
             Stream::Tcp(s) => s.set_raw(),
+            #[cfg(feature = "transport-v1")]
+            Stream::Quic(s) => s.framed.set_raw(),
         }
     }
 
@@ -47,6 +67,8 @@ impl Stream {
             Stream::WebRTC(s) => s.set_max_packet_length(n),
             Stream::WebSocket(s) => s.set_max_packet_length(n),
             Stream::Tcp(s) => s.codec_mut().set_max_packet_length(n),
+            #[cfg(feature = "transport-v1")]
+            Stream::Quic(s) => s.framed.codec_mut().set_max_packet_length(n),
         }
     }
 
@@ -57,6 +79,8 @@ impl Stream {
             Stream::WebRTC(s) => s.send_bytes(bytes).await,
             Stream::WebSocket(s) => s.send_bytes(bytes).await,
             Stream::Tcp(s) => s.send_bytes(bytes).await,
+            #[cfg(feature = "transport-v1")]
+            Stream::Quic(s) => s.framed.send_bytes(bytes).await,
         }
     }
 
@@ -67,6 +91,8 @@ impl Stream {
             Stream::WebRTC(s) => s.send_raw(bytes).await,
             Stream::WebSocket(s) => s.send_raw(bytes).await,
             Stream::Tcp(s) => s.send_raw(bytes).await,
+            #[cfg(feature = "transport-v1")]
+            Stream::Quic(s) => s.framed.send_raw(bytes).await,
         }
     }
 
@@ -77,6 +103,8 @@ impl Stream {
             Stream::WebRTC(s) => s.set_key(key),
             Stream::WebSocket(s) => s.set_key(key),
             Stream::Tcp(s) => s.set_key(key),
+            #[cfg(feature = "transport-v1")]
+            Stream::Quic(s) => s.framed.set_key(key),
         }
     }
 
@@ -100,6 +128,8 @@ impl Stream {
                 Stream::WebRTC(_) => bail!("key exchange version 1 does not apply to WebRTC"),
                 Stream::WebSocket(s) => s.set_key_split(key, is_initiator, t),
                 Stream::Tcp(s) => s.set_key_split(key, is_initiator, t),
+                #[cfg(feature = "transport-v1")]
+                Stream::Quic(s) => s.framed.set_key_split(key, is_initiator, t),
             },
             v => bail!("unsupported key exchange version {}", v),
         }
@@ -148,6 +178,8 @@ impl Stream {
             Stream::WebRTC(s) => s.is_secured(),
             Stream::WebSocket(s) => s.is_secured(),
             Stream::Tcp(s) => s.is_secured(),
+            #[cfg(feature = "transport-v1")]
+            Stream::Quic(s) => s.framed.is_secured(),
         }
     }
 
@@ -242,6 +274,8 @@ impl Stream {
             Stream::WebRTC(s) => s.next_timeout(timeout).await,
             Stream::WebSocket(s) => s.next_timeout(timeout).await,
             Stream::Tcp(s) => s.next_timeout(timeout).await,
+            #[cfg(feature = "transport-v1")]
+            Stream::Quic(s) => s.framed.next_timeout(timeout).await,
         }
     }
 
@@ -253,6 +287,8 @@ impl Stream {
             Self::WebRTC(s) => s.send(msg).await,
             Self::WebSocket(ws) => ws.send(msg).await,
             Self::Tcp(tcp) => tcp.send(msg).await,
+            #[cfg(feature = "transport-v1")]
+            Self::Quic(s) => s.framed.send(msg).await,
         }
     }
 
@@ -264,6 +300,8 @@ impl Stream {
             Self::WebRTC(s) => s.next().await,
             Self::WebSocket(ws) => ws.next().await,
             Self::Tcp(tcp) => tcp.next().await,
+            #[cfg(feature = "transport-v1")]
+            Self::Quic(s) => s.framed.next().await,
         }
     }
 
@@ -274,12 +312,30 @@ impl Stream {
             Self::WebRTC(s) => s.local_addr(),
             Self::WebSocket(ws) => ws.local_addr(),
             Self::Tcp(tcp) => tcp.local_addr(),
+            #[cfg(feature = "transport-v1")]
+            Self::Quic(s) => s.framed.local_addr(),
         }
     }
 
     #[inline]
     pub fn from(stream: TcpStream, stream_addr: SocketAddr) -> Self {
         Self::Tcp(tcp::FramedStream::from(stream, stream_addr))
+    }
+
+    #[cfg(feature = "transport-v1")]
+    pub fn from_quic(duplex: QuicDuplex, local_addr: SocketAddr, control: LegControl) -> Self {
+        Self::Quic(QuicFramed {
+            framed: tcp::FramedStream::from(duplex, local_addr),
+            control,
+        })
+    }
+
+    #[cfg(feature = "transport-v1")]
+    pub fn quic_control(&self) -> Option<&LegControl> {
+        match self {
+            Self::Quic(s) => Some(&s.control),
+            _ => None,
+        }
     }
 }
 
