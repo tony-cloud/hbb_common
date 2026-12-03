@@ -2431,6 +2431,84 @@ struct PeerDisplaySave<'a> {
     explicit_seeds: &'a [PeerDisplayOption],
 }
 
+#[cfg(feature = "transport-v1")]
+#[must_use]
+pub struct PreparedPeerReplace {
+    _writer: std::sync::MutexGuard<'static, ()>,
+    staged: Option<PathBuf>,
+    rename: Option<(PathBuf, PathBuf)>,
+    receipt: Option<blocking::Task<std::io::Result<()>>>,
+}
+
+#[cfg(feature = "transport-v1")]
+impl PreparedPeerReplace {
+    fn stage(
+        writer: std::sync::MutexGuard<'static, ()>,
+        target: PathBuf,
+        config: impl serde::Serialize,
+    ) -> Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        let data = toml::to_string_pretty(&config)?;
+        let parent = target.parent().ok_or_else(|| anyhow!("Invalid peer config path"))?;
+        fs::create_dir_all(parent)?;
+        let staged = target.with_extension(format!("{}.tmp", crate::uuid::Uuid::new_v4().simple()));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(&staged)?;
+        let prepared = Self {
+            _writer: writer,
+            staged: Some(staged.clone()),
+            rename: Some((staged, target)),
+            receipt: None,
+        };
+        #[cfg(unix)]
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        let written = file.write_all(data.as_bytes()).and_then(|()| file.sync_all());
+        drop(file);
+        written?;
+        Ok(prepared)
+    }
+
+    pub fn submit_replace(&mut self) {
+        if let Some((staged, target)) = self.rename.take() {
+            self.receipt = Some(blocking::unblock(move || fs::rename(staged, target)));
+        }
+    }
+
+    pub fn finish(mut self) -> Result<()> {
+        let receipt = self.receipt.take().ok_or_else(|| anyhow!("Peer replacement was not submitted"))?;
+        self.wait_for_replace(receipt)?;
+        Ok(())
+    }
+
+    fn wait_for_replace(&mut self, receipt: blocking::Task<std::io::Result<()>>) -> std::io::Result<()> {
+        // Keep the shared writer until the independent filesystem executor completes.
+        futures::executor::block_on(receipt)?;
+        self.staged = None;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "transport-v1")]
+impl Drop for PreparedPeerReplace {
+    fn drop(&mut self) {
+        if let Some(receipt) = self.receipt.take() {
+            if let Err(error) = self.wait_for_replace(receipt) {
+                log::warn!("Could not finish peer config replacement: {error}");
+            }
+        }
+        if let Some(staged) = self.staged.take() {
+            if let Err(error) = fs::remove_file(staged) {
+                log::warn!("Could not remove staged peer config: {error}");
+            }
+        }
+    }
+}
+
 impl PeerConfig {
     pub fn load(id: &str) -> PeerConfig {
         let _lock = CONFIG.read().unwrap();
@@ -2587,6 +2665,14 @@ impl PeerConfig {
         stored: Option<&toml::Table>,
         display: PeerDisplaySave<'_>,
     ) -> Result<()> {
+        store_path(path, Self::display_config_value(config, stored, display)?)
+    }
+
+    fn display_config_value(
+        config: Self,
+        stored: Option<&toml::Table>,
+        display: PeerDisplaySave<'_>,
+    ) -> Result<toml::Value> {
         let mut outgoing = toml::Value::try_from(config)?;
         let table = outgoing
             .as_table_mut()
@@ -2651,7 +2737,82 @@ impl PeerConfig {
                 }
             }
         }
-        store_path(path, outgoing)
+        Ok(outgoing)
+    }
+
+    #[cfg(feature = "transport-v1")]
+    pub fn prepare_recent_update(
+        id: &str,
+        display_plan: Option<(&[PeerDisplayOption], &[PeerDisplayOption])>,
+        edit: impl FnOnce(&mut Self),
+    ) -> Result<(PreparedPeerReplace, Self)> {
+        let _config = CONFIG.read().unwrap();
+        let writer = PEER_CONFIG_WRITE_LOCK.lock().unwrap();
+        let path = Self::path(id);
+        let stored = Self::read_display_config(&path)?;
+        let mut config = Self::from_peer_table(stored.as_ref())?;
+        let credential = std::mem::take(&mut config.trusted_device_v2);
+        config.password = decrypt_vec_or_original(&config.password, PASSWORD_ENC_VERSION).0;
+        for key in ["rdp_password", "os-username", "os-password"] {
+            if let Some(value) = config.options.get_mut(key) {
+                *value = decrypt_str_or_original(value, PASSWORD_ENC_VERSION).0;
+            }
+        }
+        edit(&mut config);
+        config.trusted_device_v2.clear();
+
+        let mut outgoing = config.clone();
+        outgoing.trusted_device_v2 = credential;
+        outgoing.password =
+            encrypt_vec_or_original(&outgoing.password, PASSWORD_ENC_VERSION, ENCRYPT_MAX_LEN);
+        for key in ["rdp_password", "os-username", "os-password"] {
+            if let Some(value) = outgoing.options.get_mut(key) {
+                *value = encrypt_str_or_original(value, PASSWORD_ENC_VERSION, ENCRYPT_MAX_LEN);
+            }
+        }
+        let replacement = match display_plan {
+            Some((preserve, explicit_seeds)) => PreparedPeerReplace::stage(
+                writer,
+                path,
+                Self::display_config_value(
+                    outgoing,
+                    stored.as_ref(),
+                    PeerDisplaySave { preserve, explicit_seeds },
+                )?,
+            )?,
+            None => PreparedPeerReplace::stage(writer, path, outgoing)?,
+        };
+        Ok((replacement, config))
+    }
+
+    #[cfg(feature = "transport-v1")]
+    pub fn prepare_trusted_device(
+        id: &str,
+        ciphertext: String,
+        info: PeerInfoSerde,
+        explicit_seeds: &[PeerDisplayOption],
+    ) -> Result<PreparedPeerReplace> {
+        let writer = PEER_CONFIG_WRITE_LOCK.lock().unwrap();
+        let path = Self::path(id);
+        let stored = Self::read_display_config(&path)?;
+        let mut config = Self::from_peer_table(stored.as_ref())?;
+        config.trusted_device_v2 = ciphertext;
+        config.info = info;
+        let outgoing = Self::display_config_value(config, stored.as_ref(), PeerDisplaySave {
+            preserve: &PeerDisplayOption::ALL,
+            explicit_seeds,
+        })?;
+        PreparedPeerReplace::stage(writer, path, outgoing)
+    }
+
+    #[cfg(feature = "transport-v1")]
+    fn from_peer_table(stored: Option<&toml::Table>) -> Result<Self> {
+        match stored {
+            Some(table) => toml::Value::Table(table.clone())
+                .try_into::<Self>()
+                .map_err(|_| anyhow!("Invalid peer configuration file")),
+            None => Ok(Self::default()),
+        }
     }
 
     pub fn get_trusted_device_v2(id: &str) -> crate::ResultType<String> {
@@ -5084,6 +5245,116 @@ unrelated = "disk-sibling"
             let cfg = toml::from_str::<PeerConfig>(wrong_field_str);
             assert_eq!(cfg, Ok(cfg_to_compare), "Failed to test wrong_field_str");
         }
+    }
+
+    #[cfg(feature = "transport-v1")]
+    #[test]
+    fn peer_selected_replacement_preserves_later_credentials_and_preferences() {
+        const CHILD: &str = "RUSTDESK_TEST_PEER_REPLACE_CHILD";
+        const TEST: &str =
+            "config::tests::peer_selected_replacement_preserves_later_credentials_and_preferences";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        struct TestDir(PathBuf);
+        impl Drop for TestDir {
+            fn drop(&mut self) {
+                if let Err(error) = fs::remove_dir_all(&self.0) {
+                    eprintln!("Could not remove test directory: {error}");
+                }
+            }
+        }
+        let root = std::env::temp_dir().join(format!("rustdesk-peer-replace-{}", crate::uuid::Uuid::new_v4()));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&root).unwrap();
+        let root = TestDir(root);
+        let profile_path = root.0.join("profile");
+        #[cfg(target_os = "macos")]
+        {
+            ORG.write().unwrap().clear();
+        }
+        *APP_NAME.write().unwrap() = profile_path.to_str().unwrap().to_owned();
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            *APP_DIR.write().unwrap() = profile_path.to_str().unwrap().to_owned();
+        }
+        assert!(Config::file().starts_with(&root.0));
+
+        let id = crate::uuid::Uuid::new_v4().to_string();
+        let path = PeerConfig::path(&id);
+        assert!(path.starts_with(&root.0));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            "password = [1, 2, 3]\ntrusted_device_v2 = 'first'\n[options]\ncolor = 'original'\n",
+        )
+        .unwrap();
+        let before = fs::read(&path).unwrap();
+
+        let plan = Some((PeerDisplayOption::ALL.as_slice(), [].as_slice()));
+        let (denied, working) = PeerConfig::prepare_recent_update(&id, plan, |config| {
+            assert_eq!(config.password, [1, 2, 3]);
+            assert!(config.trusted_device_v2.is_empty());
+            config.options.insert("color".into(), "retired".into());
+        })
+        .unwrap();
+        assert!(working.trusted_device_v2.is_empty());
+        drop(denied);
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        let (mut recent, _) = PeerConfig::prepare_recent_update(&id, plan, |config| {
+            config.options.insert("color".into(), "current".into());
+        })
+        .unwrap();
+        std::thread::scope(|scope| {
+            let newer = scope.spawn(|| {
+                let mut trust = PeerConfig::prepare_trusted_device(
+                    &id,
+                    "later".into(),
+                    PeerInfoSerde::default(),
+                    &[],
+                )
+                .unwrap();
+                trust.submit_replace();
+                trust.finish().unwrap();
+            });
+            recent.submit_replace();
+            recent.finish().unwrap();
+            newer.join().unwrap();
+        });
+
+        assert_eq!(PeerConfig::get_trusted_device_v2(&id).unwrap(), "later");
+        let (mut append, redacted) = PeerConfig::prepare_recent_update(&id, plan, |config| {
+            config.options.insert("another".into(), "option".into());
+        })
+        .unwrap();
+        assert!(redacted.trusted_device_v2.is_empty());
+        append.submit_replace();
+        append.finish().unwrap();
+        let reopened = PeerConfig::load(&id);
+        assert_eq!(reopened.options["color"], "current");
+        assert_eq!(reopened.options["another"], "option");
+        assert_eq!(reopened.password, [1, 2, 3]);
+        assert!(reopened.trusted_device_v2.is_empty());
+        assert_eq!(PeerConfig::get_trusted_device_v2(&id).unwrap(), "later");
+        assert_eq!(PeerConfig::explicit_display_option(&id, PeerDisplayOption::ViewStyle).unwrap(), None);
     }
 
     #[test]
