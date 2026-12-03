@@ -9,9 +9,9 @@ use quinn::{
     congestion::CubicConfig,
     crypto::rustls::{HandshakeData, NoInitialCipherSuite, QuicClientConfig, QuicServerConfig},
     ClientConfig, ConnectError, Connection, ConnectionError, ConnectionStats, Dir, Endpoint,
-    EndpointConfig, Incoming, RecvStream, SendStream, ServerConfig, Side, StreamId, TokioRuntime,
-    TransportConfig, VarInt,
+    EndpointConfig, Incoming, ServerConfig, Side, StreamId, TokioRuntime, TransportConfig, VarInt,
 };
+pub use quinn::{RecvStream, SendStream};
 use rustls::{client::Resumption, crypto::ring, version::TLS13};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use std::{
@@ -275,6 +275,11 @@ impl QuicDuplex {
 
     pub fn id(&self) -> StreamId {
         self.send.id()
+    }
+
+    /// Separate the original stream halves to observe peer resets and stops during forwarding.
+    pub fn into_parts(self) -> (RecvStream, SendStream) {
+        (self.recv, self.send)
     }
 }
 
