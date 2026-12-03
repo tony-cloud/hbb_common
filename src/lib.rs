@@ -58,6 +58,8 @@ pub use flexi_logger;
 pub mod log_throttle;
 pub mod rx_probe;
 pub mod stream;
+#[cfg(feature = "transport-v1")]
+pub mod transport_v1;
 pub mod websocket;
 #[cfg(feature = "webrtc")]
 pub mod webrtc;
