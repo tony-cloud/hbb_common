@@ -1466,6 +1466,51 @@ impl Config {
         res
     }
 
+    /// Reads selected public options and the proxy requirement from one stored configuration.
+    pub fn get_options_with_proxy(keys: &[&str]) -> (HashMap<String, String>, bool) {
+        Self::snapshot_options_with_proxy(keys, &CONFIG2, &DEFAULT_SETTINGS, &OVERWRITE_SETTINGS)
+    }
+
+    fn snapshot_options_with_proxy(
+        keys: &[&str],
+        config: &RwLock<Config2>,
+        defaults: &RwLock<HashMap<String, String>>,
+        overwrites: &RwLock<HashMap<String, String>>,
+    ) -> (HashMap<String, String>, bool) {
+        let mut selected = HashMap::new();
+        let mut extend_selected = |options: &HashMap<String, String>| {
+            selected.extend(keys.iter().filter_map(|&key| {
+                if matches!(
+                    key,
+                    keys::OPTION_PROXY_URL
+                        | keys::OPTION_PROXY_USERNAME
+                        | keys::OPTION_PROXY_PASSWORD
+                ) {
+                    return None;
+                }
+                options
+                    .get(key)
+                    .map(|value| (key.to_owned(), value.clone()))
+            }));
+        };
+        let default_proxy = {
+            let defaults = defaults.read().unwrap();
+            extend_selected(&defaults);
+            defaults.contains_key(keys::OPTION_PROXY_URL)
+        };
+        let stored_proxy = {
+            let config = config.read().unwrap();
+            extend_selected(&config.options);
+            config.socks.is_some()
+        };
+        let overwrite_proxy = {
+            let overwrites = overwrites.read().unwrap();
+            extend_selected(&overwrites);
+            overwrites.contains_key(keys::OPTION_PROXY_URL)
+        };
+        (selected, default_proxy || stored_proxy || overwrite_proxy)
+    }
+
     /// Keep selected keys explicit in the writable map, including their absence.
     pub fn get_options_with_explicit_keys(keys: &[&str]) -> HashMap<String, String> {
         let mut options = DEFAULT_SETTINGS.read().unwrap().clone();
@@ -4290,6 +4335,57 @@ mod tests {
         assert_eq!(incoming["present"], "local");
         assert!(!incoming.contains_key("absent"));
         assert_eq!(incoming["editable"], "changed");
+    }
+
+    #[test]
+    fn snapshots_selected_options_and_proxy_requirement() {
+        let mut stored = Config2::default();
+        stored.options = HashMap::from([
+            ("overwritten".into(), "stored".into()),
+            ("stored".into(), String::new()),
+            ("unselected".into(), "stored".into()),
+            (keys::OPTION_PROXY_URL.into(), "ignored".into()),
+        ]);
+        let config = RwLock::new(stored);
+        let defaults = RwLock::new(HashMap::from([
+            ("overwritten".into(), "default".into()),
+            ("stored".into(), "default".into()),
+            ("default".into(), "default".into()),
+            (keys::OPTION_PROXY_USERNAME.into(), "user".into()),
+        ]));
+        let overwrites = RwLock::new(HashMap::from([
+            ("overwritten".into(), "override".into()),
+            (keys::OPTION_PROXY_PASSWORD.into(), "password".into()),
+        ]));
+        let keys = [
+            "overwritten",
+            "stored",
+            "default",
+            "absent",
+            keys::OPTION_PROXY_URL,
+            keys::OPTION_PROXY_USERNAME,
+            keys::OPTION_PROXY_PASSWORD,
+        ];
+        let snapshot =
+            || Config::snapshot_options_with_proxy(&keys, &config, &defaults, &overwrites);
+        let expected = HashMap::from([
+            ("overwritten".into(), "override".into()),
+            ("stored".into(), String::new()),
+            ("default".into(), "default".into()),
+        ]);
+        assert_eq!(snapshot(), (expected.clone(), false));
+
+        config.write().unwrap().socks = Some(Socks5Server::default());
+        assert_eq!(snapshot(), (expected.clone(), true));
+        config.write().unwrap().socks = None;
+        for settings in [&defaults, &overwrites] {
+            settings
+                .write()
+                .unwrap()
+                .insert(keys::OPTION_PROXY_URL.into(), String::new());
+            assert_eq!(snapshot(), (expected.clone(), true));
+            settings.write().unwrap().remove(keys::OPTION_PROXY_URL);
+        }
     }
 
     #[test]
