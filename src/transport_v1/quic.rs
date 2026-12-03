@@ -229,6 +229,16 @@ impl LegControl {
         self.connection.close(VarInt::from_u32(0), b"closed");
     }
 
+    /// Keep the dialed leg's endpoint running long enough for its close frame to be sent.
+    pub async fn drain_closed(&self, timeout: Duration) {
+        let Some(endpoint) = &self.client_endpoint else {
+            return;
+        };
+        if self.is_closed() && time::timeout(timeout, endpoint.wait_idle()).await.is_err() {
+            log::trace!("QUIC close drain timed out");
+        }
+    }
+
     pub async fn closed(&self) -> ConnectionError {
         self.connection.closed().await
     }
