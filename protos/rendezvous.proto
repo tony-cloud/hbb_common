@@ -119,6 +119,8 @@ message RegisterPk {
   string old_id = 4;
   bool no_register_device = 5;
   bool supports_webrtc_signaling_ticket = 1001;
+  // Serialized TransportCapabilities. The registration proof binds these exact bytes.
+  bytes transport_capabilities = 1002;
 }
 
 message RegisterPkResponse {
@@ -134,6 +136,7 @@ message RegisterPkResponse {
   }
   Result result = 1;
   int32 keep_alive = 2;
+  TransportRegistrationChallenge transport_challenge = 1002;
 }
 
 message PunchHoleResponse {
@@ -176,6 +179,7 @@ message RequestRelay {
   ControlPermissions control_permissions = 9;
   ControlledContext controlled_context = 10;
   string switch_code = 11;
+  TransportHostInvitation transport_invitation = 1002;
 }
 
 message RelayResponse {
@@ -285,6 +289,173 @@ message IceCandidate {
   bytes webrtc_signaling_ticket = 1001;
 }
 
+message TransportNegotiation {
+  uint32 version = 1;
+  bytes attempt_id = 2;
+  oneof payload {
+    TransportDiscover discover = 3;
+    TransportOffer offer = 4;
+    TransportPrepare prepare = 5;
+    TransportGrant grant = 6;
+    TransportCommit commit = 7;
+    TransportResult result = 8;
+    TransportHostProof host_proof = 9;
+  }
+}
+
+message TransportDiscover {}
+
+message TransportOffer {
+  repeated TransportRelayEndpoint endpoints = 1;
+  // Bits: protected V1 negotiation = 1, registration proof = 2.
+  uint64 service_features = 2;
+}
+
+message TransportRelayEndpoint {
+  string authority_id = 1;
+  string tls_name = 2;
+  string address = 3;
+  // Bits: QUIC = 1, mixed TCP = 2, mixed verified WSS = 4.
+  uint64 leg_features = 4;
+  repeated uint32 profile_id = 5;
+}
+
+message TransportCapabilities {
+  // Bits: QUIC = 1, Session V2 = 2, reliable lanes = 4, media datagrams = 8.
+  uint64 peer_features = 1;
+  repeated ConnType purposes = 2;
+  // Values: Inherit = 0, Auto = 1, Prefer TCP = 2, Prefer UDP = 3.
+  uint32 preference = 3;
+  // Bits: TCP = 1, UDP = 2. Zero denies all wires.
+  uint32 allowed_wires = 4;
+  repeated uint32 profile_id = 5;
+}
+
+message TransportRegistrationChallenge {
+  // Serialized TransportRegistrationClaims. Sign the original bytes.
+  bytes claims = 1;
+}
+
+message TransportRegistrationClaims {
+  bytes challenge_id = 1;
+  bytes nonce = 2;
+  bytes claimed_capabilities_digest = 3;
+  uint64 expires = 4;
+  string authority = 5;
+  string host_id = 6;
+}
+
+message TransportHostProof {
+  bytes signature = 1;
+}
+
+message TransportPrepare {
+  string target = 1;
+  ConnType purpose = 2;
+  string licence_key = 3;
+  string token = 4;
+  TransportCapabilities viewer = 5;
+  uint64 required_peer_features = 6;
+  uint64 required_leg_features = 7;
+}
+
+message TransportGrant {
+  bytes pairing_id = 1;
+  TransportRelayEndpoint relay = 2;
+  // Only a grant for a legacy host omits its capabilities.
+  TransportCapabilities host = 3;
+  bytes signed_host_id_pk = 4;
+  TransportAdmission viewer_ticket = 5;
+  uint64 expires = 6;
+}
+
+message TransportCommit {
+  bytes pairing_id = 1;
+  TransportLegKind selected_leg = 2;
+}
+
+message TransportResult {
+  TransportStatus status = 1;
+  string reason = 2;
+}
+
+message TransportHostInvitation {
+  bytes attempt_id = 1;
+  bytes pairing_id = 2;
+  TransportRelayEndpoint relay = 3;
+  TransportAdmission host_ticket = 4;
+  ConnType purpose = 5;
+}
+
+message RelayAttachment {
+  uint32 version = 1;
+  bytes attempt_id = 2;
+  oneof payload {
+    RelayRedeem redeem = 3;
+    RelayReady ready = 4;
+    RelayRefused refused = 5;
+  }
+}
+
+message RelayRedeem {
+  TransportAdmission ticket = 1;
+}
+
+message RelayReady {
+  bytes pairing_id = 1;
+  TransportLegKind local_leg = 2;
+}
+
+message RelayRefused {
+  TransportStatus status = 1;
+}
+
+message TransportAdmission {
+  // Serialized TransportAdmissionClaims. Verify the original bytes.
+  bytes claims = 1;
+  bytes signature = 2;
+}
+
+message TransportAdmissionClaims {
+  uint32 version = 1;
+  string issuer = 2;
+  string relay_audience = 3;
+  bytes pairing_id = 4;
+  bytes attempt_id = 5;
+  TransportRole role = 6;
+  string target = 7;
+  ConnType purpose = 8;
+  // Bits: QUIC = 1, TCP = 2, verified WSS = 4.
+  uint32 allowed_leg_mask = 9;
+  uint64 issued_at = 10;
+  uint64 expires = 11;
+  bytes nonce = 12;
+  optional bytes mixed_alias_sha256 = 13;
+}
+
+enum TransportRole {
+  TRANSPORT_ROLE_UNSPECIFIED = 0;
+  TRANSPORT_ROLE_VIEWER = 1;
+  TRANSPORT_ROLE_HOST = 2;
+}
+
+enum TransportLegKind {
+  TRANSPORT_LEG_KIND_UNSPECIFIED = 0;
+  TRANSPORT_LEG_KIND_QUIC = 1;
+  TRANSPORT_LEG_KIND_TCP = 2;
+  TRANSPORT_LEG_KIND_VERIFIED_WSS = 3;
+}
+
+enum TransportStatus {
+  TRANSPORT_STATUS_UNSPECIFIED = 0;
+  TRANSPORT_STATUS_ACCEPTED = 1;
+  TRANSPORT_STATUS_UNSUPPORTED = 2;
+  TRANSPORT_STATUS_UNREACHABLE = 3;
+  TRANSPORT_STATUS_REFUSED = 4;
+  TRANSPORT_STATUS_CONFLICT = 5;
+  TRANSPORT_STATUS_EXPIRED = 6;
+}
+
 message RendezvousMessage {
   oneof union {
     RegisterPeer register_peer = 6;
@@ -311,5 +482,7 @@ message RendezvousMessage {
     HttpProxyRequest http_proxy_request = 27;
     HttpProxyResponse http_proxy_response = 28;
     IceCandidate ice_candidate = 29;
+    TransportNegotiation transport_negotiation = 30;
+    RelayAttachment relay_attachment = 31;
   }
 }
