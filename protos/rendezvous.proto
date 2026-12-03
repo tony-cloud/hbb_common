@@ -307,7 +307,7 @@ message TransportDiscover {}
 
 message TransportOffer {
   repeated TransportRelayEndpoint endpoints = 1;
-  // Bits: protected V1 negotiation = 1, registration proof = 2.
+  // Bits: protected V1 negotiation = 1, registration proof = 2, peer feature selection = 4.
   uint64 service_features = 2;
 }
 
@@ -321,7 +321,7 @@ message TransportRelayEndpoint {
 }
 
 message TransportCapabilities {
-  // Bits: QUIC = 1, Session V2 = 2, reliable lanes = 4, media datagrams = 8.
+  // Bits: QUIC = 1, Session V2 = 2, reliable lanes = 4, media datagrams = 8, same-leg recovery = 16.
   uint64 peer_features = 1;
   repeated ConnType purposes = 2;
   // Values: Inherit = 0, Auto = 1, Prefer TCP = 2, Prefer UDP = 3.
@@ -431,6 +431,17 @@ message TransportAdmissionClaims {
   uint64 expires = 11;
   bytes nonce = 12;
   optional bytes mixed_alias_sha256 = 13;
+  // Absent for the base QUIC profile.
+  optional uint64 negotiated_peer_features = 14;
+}
+
+// First encrypted peer record on a QUIC leg with negotiated same-leg recovery.
+message TransportSessionReady {
+  bytes attempt_id = 1;
+  bytes pairing_id = 2;
+  TransportRole role = 3;
+  uint64 negotiated_peer_features = 4;
+  ConnType purpose = 5;
 }
 
 enum TransportRole {
